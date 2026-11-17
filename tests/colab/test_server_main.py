@@ -13,7 +13,10 @@ import pytest
 
 from colab.server_main import (
     build_assistant,
+    build_matting_engine,
+    make_before_matting_hook,
     parse_tunnel_url_from_text,
+    prefetch_matting_weights,
     start_cloudflared,
     stop_server_and_tunnel,
 )
@@ -135,3 +138,120 @@ def test_start_cloudflared_rerun_safe_stops_existing_proc() -> None:
         mock_old_proc.terminate.assert_called_once()
         assert url == "https://test.trycloudflare.com"
         assert hasattr(proc, "log_file")
+
+
+def test_build_matting_engine_disabled() -> None:
+    """When enabled=False, build_matting_engine returns None."""
+    engine = build_matting_engine(
+        enabled=False,
+        model_id="hustvl/vitmatte-small-composition-1k",
+        max_side=1536,
+        device="cuda",
+    )
+    assert engine is None
+
+
+def test_build_matting_engine_lazy_not_loaded() -> None:
+    """When enabled=True, MattingEngine is built but NEVER loaded."""
+    engine = build_matting_engine(
+        enabled=True,
+        model_id="hustvl/vitmatte-small-composition-1k",
+        max_side=1536,
+        device="cpu",
+    )
+    assert engine is not None
+    assert engine.loaded is False
+    assert engine.model_id == "hustvl/vitmatte-small-composition-1k"
+    assert engine.max_side == 1536
+    assert engine.device == "cpu"
+
+
+def test_prefetch_matting_weights() -> None:
+    """prefetch_matting_weights delegates to huggingface_hub.snapshot_download."""
+    with patch("huggingface_hub.snapshot_download") as mock_download:
+        prefetch_matting_weights("hustvl/vitmatte-small-composition-1k")
+        mock_download.assert_called_once_with(repo_id="hustvl/vitmatte-small-composition-1k")
+
+
+def test_make_before_matting_hook_sufficient_vram() -> None:
+    """When free VRAM >= threshold, assistant is not unloaded."""
+    mock_assistant = MagicMock()
+    mock_assistant.loaded = True
+
+    hook = make_before_matting_hook(
+        assistant=mock_assistant,
+        min_free_vram_gb=1.5,
+        free_vram_fn=lambda: 2.0,
+    )
+    hook()
+    mock_assistant.unload.assert_not_called()
+
+
+def test_make_before_matting_hook_low_vram_unloads_assistant() -> None:
+    """When free VRAM < threshold and assistant is loaded, assistant.unload() is called and logged."""
+    mock_assistant = MagicMock()
+    mock_assistant.loaded = True
+    mock_logger = MagicMock()
+
+    hook = make_before_matting_hook(
+        assistant=mock_assistant,
+        min_free_vram_gb=1.5,
+        free_vram_fn=lambda: 1.0,
+        logger=mock_logger,
+    )
+    hook()
+    mock_assistant.unload.assert_called_once()
+    mock_logger.info.assert_called_once()
+
+
+def test_make_before_matting_hook_low_vram_assistant_not_loaded() -> None:
+    """When assistant is not loaded, hook does not call unload()."""
+    mock_assistant = MagicMock()
+    mock_assistant.loaded = False
+
+    hook = make_before_matting_hook(
+        assistant=mock_assistant,
+        min_free_vram_gb=1.5,
+        free_vram_fn=lambda: 0.8,
+    )
+    hook()
+    mock_assistant.unload.assert_not_called()
+
+
+def test_make_before_matting_hook_tuple_mem_info() -> None:
+    """free_vram_fn returning (free_bytes, total_bytes) is converted correctly."""
+    mock_assistant = MagicMock()
+    mock_assistant.loaded = True
+
+    hook = make_before_matting_hook(
+        assistant=mock_assistant,
+        min_free_vram_gb=1.5,
+        free_vram_fn=lambda: (int(1.0 * 1024**3), 16 * 1024**3),
+    )
+    hook()
+    mock_assistant.unload.assert_called_once()
+
+
+def test_make_before_matting_hook_none_assistant_safe() -> None:
+    """When assistant is None, hook completes safely without crashing."""
+    hook = make_before_matting_hook(
+        assistant=None,
+        min_free_vram_gb=1.5,
+        free_vram_fn=lambda: 0.5,
+    )
+    hook()  # Should not raise
+
+
+def test_make_before_matting_hook_no_cuda_no_op() -> None:
+    """When free_vram_fn is None and CUDA is unavailable, hook is a safe no-op."""
+    mock_assistant = MagicMock()
+    mock_assistant.loaded = True
+
+    hook = make_before_matting_hook(
+        assistant=mock_assistant,
+        min_free_vram_gb=1.5,
+        free_vram_fn=None,
+    )
+    hook()
+    mock_assistant.unload.assert_not_called()
+
