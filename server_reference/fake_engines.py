@@ -167,6 +167,19 @@ class FakePromptAssistant:
             except ValueError:
                 scope = Scope.ENTIRE_PATCH
 
+        req = (user_request or "").strip()
+        if not req:
+            return PromptSuggestion(
+                target_description="Miếng huy hiệu thêu trên sản phẩm",
+                scope=scope,
+                sam_prompt="patch",
+                alternative_prompts=["embroidered patch", "badge"],
+                location_hint="front center panel",
+                needs_clarification=False,
+                clarification_question="",
+                reason="Tự động chọn artwork chính từ hình ảnh",
+            )
+
         return PromptSuggestion(
             target_description="Embroidered fabric patch on baseball cap",
             scope=scope,

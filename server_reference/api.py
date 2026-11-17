@@ -158,7 +158,7 @@ def create_app(
     @app.post("/api/v1/assistant/prompt", response_model=PromptSuggestion)
     def assistant_prompt(
         image: UploadFile = File(...),
-        user_request: str = Form(...),
+        user_request: str = Form(""),
         scope_preference: Optional[str] = Form("auto"),
         _: None = Depends(verify_auth),
     ) -> PromptSuggestion:
@@ -168,8 +168,6 @@ def create_app(
 
         # Validate user_request
         clean_request = user_request.strip() if user_request else ""
-        if not clean_request:
-            raise HTTPException(status_code=422, detail="user_request must not be empty")
         if len(clean_request) > 1000:
             raise HTTPException(status_code=422, detail="user_request exceeds maximum length of 1000 characters")
 

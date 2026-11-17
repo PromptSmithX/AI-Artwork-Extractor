@@ -407,14 +407,26 @@ def test_assistant_endpoints(fake_sam: FakeSam3Engine):
     )
     assert resp_502.status_code == 502
 
-    # 4. user_request validation (empty -> 422, >1000 chars -> 422)
+    # 4. user_request validation (empty or missing -> 200 auto mode, >1000 chars -> 422)
     resp_empty_req = client_ok.post(
         "/api/v1/assistant/prompt",
         headers=headers,
         data={"user_request": "   "},
         files={"image": ("cap.jpg", img_bytes, "image/jpeg")},
     )
-    assert resp_empty_req.status_code == 422
+    assert resp_empty_req.status_code == 200
+    sug_empty = PromptSuggestion.model_validate(resp_empty_req.json())
+    assert sug_empty.sam_prompt != ""
+
+    resp_missing_req = client_ok.post(
+        "/api/v1/assistant/prompt",
+        headers=headers,
+        data={},
+        files={"image": ("cap.jpg", img_bytes, "image/jpeg")},
+    )
+    assert resp_missing_req.status_code == 200
+    sug_missing = PromptSuggestion.model_validate(resp_missing_req.json())
+    assert sug_missing.sam_prompt != ""
 
     resp_long_req = client_ok.post(
         "/api/v1/assistant/prompt",

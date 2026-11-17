@@ -285,6 +285,15 @@ export function initializeMockStore() {
       })
     },
 
+    autoExtract: async () => {
+      await useAppStore.getState().askAssistant()
+      const s = useAppStore.getState().suggestion
+      if (s?.sam_prompt && !s.needs_clarification) {
+        useAppStore.setState({ mode: 'text', prompt: s.sam_prompt })
+        await useAppStore.getState().runSegmentation()
+      }
+    },
+
     usePrompt: (prompt: string) => {
       useAppStore.setState({ prompt })
     },

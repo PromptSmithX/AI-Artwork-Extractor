@@ -109,7 +109,7 @@ def test_suggest_success():
 
 
 def test_suggest_retry_then_success():
-    """Model returns non-JSON on 1st turn, then valid JSON on retry turn."""
+    """Model returns non-JSON on 1st turn -> raises PromptAssistantOutputError with exactly 1 call (no retry)."""
     invalid_json = "I cannot determine the patch. Here is what I think: maybe a flower."
     valid_json = """{
         "target_description": "Flower motif",
@@ -121,37 +121,27 @@ def test_suggest_retry_then_success():
     asst = SubclassPromptAssistant(outputs=[invalid_json, valid_json])
     img = Image.new("RGB", (100, 100), "red")
 
-    res = asst.suggest(img, "Lấy bông hoa")
+    with pytest.raises(PromptAssistantOutputError):
+        asst.suggest(img, "Lấy bông hoa")
 
-    assert asst.call_count == 2
-    assert res.scope == Scope.INNER_ARTWORK
-    assert res.sam_prompt == "embroidered red flower"
-
-    # Verify retry messages structure
-    retry_msgs = asst.received_messages[1]
-    assert len(retry_msgs) == 4
-    assert retry_msgs[0]["role"] == "system"
-    assert retry_msgs[1]["role"] == "user"
-    assert retry_msgs[2]["role"] == "assistant"
-    assert retry_msgs[2]["content"][0]["text"] == invalid_json
-    assert retry_msgs[3]["role"] == "user"
-    assert retry_msgs[3]["content"][0]["text"] == "Return valid JSON only, matching the schema."
+    assert asst.call_count == 1
+    assert len(asst.received_messages) == 1
 
 
 def test_suggest_double_failure_raises_output_error():
-    """Model returns invalid JSON on both attempts -> raises PromptAssistantOutputError."""
-    asst = SubclassPromptAssistant(outputs=["Not JSON at all", "Still not valid JSON"])
+    """Model returns invalid JSON -> raises PromptAssistantOutputError on single attempt."""
+    asst = SubclassPromptAssistant(outputs=["Not JSON at all"])
     img = Image.new("RGB", (100, 100), "green")
 
-    with pytest.raises(PromptAssistantOutputError, match="failed to produce valid JSON after retry"):
+    with pytest.raises(PromptAssistantOutputError):
         asst.suggest(img, "Tách logo")
 
-    assert asst.call_count == 2
+    assert asst.call_count == 1
     assert asst.available is True  # Output error does NOT disable the assistant (unlike OOM)
 
 
 def test_suggest_vietnamese_sam_prompt_retry_then_english_accepted():
-    """Vietnamese sam_prompt on 1st turn triggers retry with English instruction, then English accepted."""
+    """Vietnamese sam_prompt on 1st turn raises PromptAssistantOutputError immediately without retry."""
     vn_json = """{
         "target_description": "Bông hoa đỏ trên túi",
         "scope": "inner_artwork",
@@ -159,50 +149,30 @@ def test_suggest_vietnamese_sam_prompt_retry_then_english_accepted():
         "alternative_prompts": ["hoa đỏ"],
         "needs_clarification": false
     }"""
-    en_json = """{
-        "target_description": "Bông hoa đỏ trên túi",
-        "scope": "inner_artwork",
-        "sam_prompt": "embroidered red poppy flowers",
-        "alternative_prompts": ["red flower"],
-        "needs_clarification": false
-    }"""
-    asst = SubclassPromptAssistant(outputs=[vn_json, en_json])
+    asst = SubclassPromptAssistant(outputs=[vn_json])
     img = Image.new("RGB", (100, 100), "red")
 
-    res = asst.suggest(img, "lấy bông hoa đỏ trên túi")
+    with pytest.raises(PromptAssistantOutputError, match="must be in English"):
+        asst.suggest(img, "lấy bông hoa đỏ trên túi")
 
-    assert asst.call_count == 2
-    assert res.sam_prompt == "embroidered red poppy flowers"
-    assert res.alternative_prompts == ["red flower"]
-
-    # Verify retry prompt explicitly reminded that sam_prompt and alternative_prompts must be in English
-    retry_msgs = asst.received_messages[1]
-    assert len(retry_msgs) == 4
-    retry_user_text = retry_msgs[3]["content"][0]["text"]
-    assert "sam_prompt and alternative_prompts must be in English" in retry_user_text
+    assert asst.call_count == 1
 
 
 def test_suggest_vietnamese_sam_prompt_double_failure():
-    """Vietnamese sam_prompt on both turns raises PromptAssistantOutputError."""
-    vn_json_1 = """{
+    """Vietnamese sam_prompt raises PromptAssistantOutputError on single turn."""
+    vn_json = """{
         "target_description": "Bông hoa",
         "scope": "inner_artwork",
         "sam_prompt": "hoa thêu",
         "needs_clarification": false
     }"""
-    vn_json_2 = """{
-        "target_description": "Bông hoa",
-        "scope": "inner_artwork",
-        "sam_prompt": "bông hoa đỏ",
-        "needs_clarification": false
-    }"""
-    asst = SubclassPromptAssistant(outputs=[vn_json_1, vn_json_2])
+    asst = SubclassPromptAssistant(outputs=[vn_json])
     img = Image.new("RGB", (100, 100), "red")
 
     with pytest.raises(PromptAssistantOutputError, match="must be in English"):
         asst.suggest(img, "Lấy hoa")
 
-    assert asst.call_count == 2
+    assert asst.call_count == 1
     assert asst.available is True
 
 
@@ -243,18 +213,9 @@ def test_suggest_simulated_oom_first_call():
 
 
 def test_suggest_simulated_oom_on_retry():
-    """CUDA OOM on retry unloads model, sets available=False, and raises PromptAssistantUnavailable."""
-    invalid_json = "Not json"
-    oom_error = RuntimeError("CUDA out of memory. Tried to allocate 1.20 GiB")
-    asst = SubclassPromptAssistant(outputs=[invalid_json, oom_error])
-    img = Image.new("RGB", (100, 100), "yellow")
-
-    with pytest.raises(PromptAssistantUnavailable, match="CUDA Out of Memory during generation retry"):
-        asst.suggest(img, "Tách logo")
-
-    assert asst.available is False
-    assert asst.loaded is False
-    assert "CUDA Out of Memory" in asst.last_error
+    """Verify ASSISTANT_MAX_ATTEMPTS is 1 and single generation attempt is enforced."""
+    from server_reference.prompt_assistant_common import ASSISTANT_MAX_ATTEMPTS
+    assert ASSISTANT_MAX_ATTEMPTS == 1
 
 
 def test_downscale_keeps_aspect():
@@ -426,4 +387,27 @@ def test_load_sets_dtype_and_calls_eval():
     assert asst.model is mock_model
     mock_model.eval.assert_called_once()
     assert mock_from_pretrained.call_args[1].get("dtype") == torch.float16
+
+
+def test_fake_prompt_assistant_empty_request():
+    """FakePromptAssistant returns valid auto suggestion for empty/whitespace request."""
+    from server_reference.fake_engines import FakePromptAssistant
+    fake = FakePromptAssistant()
+    img = Image.new("RGB", (100, 100), "white")
+
+    # Empty request
+    sug_empty = fake.suggest(img, "")
+    assert sug_empty.sam_prompt == "patch"
+    assert sug_empty.scope == Scope.ENTIRE_PATCH
+    assert "thêu" in sug_empty.target_description
+    assert sug_empty.needs_clarification is False
+
+    # Whitespace request
+    sug_ws = fake.suggest(img, "   ")
+    assert sug_ws.sam_prompt == "patch"
+    assert sug_ws.scope == Scope.ENTIRE_PATCH
+
+    # Non-empty request retains previous behaviour
+    sug_nonempty = fake.suggest(img, "Tách logo")
+    assert sug_nonempty.sam_prompt == "embroidered fabric patch"
 

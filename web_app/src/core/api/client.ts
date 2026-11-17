@@ -221,7 +221,7 @@ export function createApiClient(config: ConnectionConfig): ApiClient {
       const url = `${baseUrl}/api/v1/assistant/prompt`
       const formData = new FormData()
       formData.append('image', req.image, req.filename)
-      formData.append('user_request', req.userRequest)
+      formData.append('user_request', req.userRequest ?? '')
       formData.append('scope_preference', req.scopePreference || 'auto')
 
       const headers: Record<string, string> = {}

@@ -100,6 +100,30 @@ describe('createApiClient', () => {
     expect(formData.get('scope_preference')).toBe('entire_patch')
   })
 
+  it('suggestPrompt() allows sending empty userRequest string', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ sam_prompt: 'patch' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    globalThis.fetch = fetchMock
+
+    const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'secret-123', timeoutMs: 5000 })
+    const dummyBlob = new Blob(['image-content'], { type: 'image/png' })
+
+    await client.suggestPrompt({
+      image: dummyBlob,
+      filename: 'sample.png',
+      userRequest: '',
+      scopePreference: 'auto',
+    })
+
+    const [, init] = fetchMock.mock.calls[0]
+    const formData = init.body as FormData
+    expect(formData.get('user_request')).toBe('')
+  })
+
   it('segment() sends Bearer token, correct FormData, and calls parseSegmentZip', async () => {
     const mockResult: SegmentResult = {
       metadata: {
