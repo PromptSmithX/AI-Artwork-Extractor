@@ -28,6 +28,9 @@ export interface HealthResponse {
   qwen_loaded: boolean
   prompt_assistant_available: boolean
   busy: boolean
+  matting_enabled?: boolean
+  matting_loaded?: boolean
+  dewarp_available?: boolean
 }
 
 export type ExportProfile = 'lean' | 'full'
@@ -113,3 +116,106 @@ export interface BoxXYXY {
   x2: number
   y2: number
 }
+
+export interface MatteMetadata {
+  operation: string
+  image_size: [number, number]
+  crop_box_xyxy_px: [number, number, number, number]
+  files: Record<string, string>
+  warnings: string[]
+  elapsed_ms: number
+  model_id: string
+  dtype: string
+  device: string
+  trimap_params: Record<string, unknown>
+  crop_padding_px: number
+}
+
+export interface DewarpMetadata {
+  operation: string
+  mode: string
+  image_size: [number, number]
+  crop_box_xyxy_px?: [number, number, number, number] | null
+  output_size: [number, number]
+  files: Record<string, string>
+  warnings: string[]
+  elapsed_ms: number
+  interpolation: string
+  geometry: Record<string, unknown>
+}
+
+export interface MatteRequest {
+  image: Blob
+  filename?: string
+  mask: Blob
+  maskFilename?: string
+  erodeKernelPx?: number
+  dilateKernelPx?: number
+  erodeIterations?: number
+  dilateIterations?: number
+  cropPaddingPx?: number
+  returnDebug?: boolean
+}
+
+export interface DewarpRequest {
+  image: Blob
+  filename?: string
+  alpha: Blob
+  alphaFilename?: string
+  mode: 'perspective' | 'tps'
+  sourcePoints: [number, number][]
+  targetPoints?: [number, number][]
+  outputSize?: [number, number]
+  interpolation?: 'linear' | 'cubic'
+}
+
+export type MatteFileKey = 'original_mask' | 'refined_alpha' | 'refined_cutout' | 'trimap'
+
+export interface MatteResult {
+  metadata: MatteMetadata
+  urls: {
+    original_mask: string
+    refined_alpha: string
+    refined_cutout: string
+    trimap?: string
+  }
+  blobs: {
+    original_mask: Blob
+    refined_alpha: Blob
+    refined_cutout: Blob
+    trimap?: Blob
+  }
+  zipBlob: Blob
+  dispose: () => void
+}
+
+export type DewarpFileKey = 'warped_rgb' | 'warped_alpha' | 'warped_cutout'
+
+export interface DewarpResult {
+  metadata: DewarpMetadata
+  geometry: Record<string, unknown>
+  urls: {
+    warped_rgb: string
+    warped_alpha: string
+    warped_cutout: string
+  }
+  blobs: {
+    warped_rgb: Blob
+    warped_alpha: Blob
+    warped_cutout: Blob
+  }
+  zipBlob: Blob
+  dispose: () => void
+}
+
+export type ExportVersion = 'original' | 'refined' | 'flattened'
+export type FlattenMode = 'perspective' | 'tps'
+
+export interface RefineParams {
+  erodeKernelPx: number
+  dilateKernelPx: number
+  erodeIterations: number
+  dilateIterations: number
+  cropPaddingPx: number
+}
+

@@ -38,6 +38,10 @@ export const formatApiErrorMessage = (kind: ApiErrorKind, detail?: string): stri
       return 'Prompt Assistant tạm thời không khả dụng — dùng prompt thủ công.'
     case 'sam_unavailable':
       return 'SAM 3 chưa sẵn sàng hoặc gặp sự cố VRAM trên Colab.'
+    case 'feature_unavailable':
+      return detail || 'Tính năng hậu xử lý tạm thời không khả dụng trên server.'
+    case 'out_of_memory':
+      return 'GPU hết bộ nhớ (Out of Memory) trong quá trình xử lý. Kết quả SAM gốc không bị ảnh hưởng.'
     case 'server':
     default:
       return detail || 'Đã xảy ra lỗi máy chủ trong quá trình xử lý.'

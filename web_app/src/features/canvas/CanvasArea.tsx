@@ -3,6 +3,7 @@ import { useAppStore } from '../../state/store'
 import { EmptyState } from '../../components/EmptyState'
 import { SvgBoxOverlay } from './SvgBoxOverlay'
 import { ZoomControls } from './ZoomControls'
+import { SvgFlattenOverlay } from '../postprocess/SvgFlattenOverlay'
 
 export interface CanvasAreaProps {
   className?: string
@@ -15,6 +16,9 @@ export const CanvasArea: React.FC<CanvasAreaProps> = ({ className = '', style })
   const mode = useAppStore((s) => s.mode)
   const box = useAppStore((s) => s.box)
   const setBox = useAppStore((s) => s.setBox)
+  const postprocess = useAppStore((s) => s.postprocess)
+  const setFlattenPoints = useAppStore((s) => s.setFlattenPoints)
+  const addFlattenPoint = useAppStore((s) => s.addFlattenPoint)
 
   // Zoom & Pan state
   const [zoom, setZoom] = useState(1)
@@ -207,7 +211,25 @@ export const CanvasArea: React.FC<CanvasAreaProps> = ({ className = '', style })
           mode={mode}
           box={box}
           onBoxChange={setBox}
+          disabled={postprocess.flattenEnabled}
         />
+
+        {/* Flatten Overlay with Perspective / TPS points */}
+        {postprocess.flattenEnabled && (
+          <SvgFlattenOverlay
+            displayWidth={displayWidth}
+            displayHeight={displayHeight}
+            naturalWidth={image.naturalWidth}
+            naturalHeight={image.naturalHeight}
+            scale={zoom}
+            mode={postprocess.flattenMode}
+            sourcePoints={postprocess.points.source}
+            targetPoints={postprocess.points.target}
+            onSourcePointsChange={(pts) => setFlattenPoints({ source: pts })}
+            onTargetPointsChange={(pts) => setFlattenPoints({ target: pts })}
+            onAddPoint={(src, dst) => addFlattenPoint(src, dst)}
+          />
+        )}
       </div>
 
       {/* Floating Canvas HUD - Bottom Left */}

@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../core/api/errors'
 import { setCanvasFactory, setImageBitmapLoader } from '../core/export/fullCutout'
-import { setApiClientFactory, setImageDimensionReader, useAppStore } from './store'
+import { createDefaultPostprocess, setApiClientFactory, setImageDimensionReader, useAppStore } from './store'
 import type { ApiClient } from '../core/api/client'
-import type { CandidateAssets, HealthResponse, PromptSuggestion, SegmentResult } from '../core/types'
+import type {
+  CandidateAssets,
+  DewarpResult,
+  HealthResponse,
+  MatteResult,
+  PromptSuggestion,
+  SegmentResult,
+} from '../core/types'
 
 describe('useAppStore', () => {
   let mockApiClient: Partial<ApiClient>
@@ -33,6 +40,7 @@ describe('useAppStore', () => {
       segmentError: null,
       segmentStartedAt: null,
       selectedCandidateId: null,
+      postprocess: createDefaultPostprocess(null),
     })
 
     mockApiClient = {
@@ -564,6 +572,341 @@ describe('useAppStore', () => {
       resultObj.dispose()
       expect(revokeSpy).toHaveBeenCalledWith('blob:composed-url')
       expect(origDispose).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('postprocess slice', () => {
+    const setupImageAndCandidate = () => {
+      const imgFile = new File(['img-content'], 'patch.png', { type: 'image/png' })
+      const origMaskBlob = new Blob(['mask-bytes'], { type: 'image/png' })
+      const origCutoutBlob = new Blob(['cutout-bytes'], { type: 'image/png' })
+
+      const candidate: CandidateAssets = {
+        meta: {
+          id: 1,
+          score: 0.95,
+          bbox_xyxy_px: [100, 100, 500, 500],
+          crop_box_xyxy_px: [90, 90, 510, 510],
+          mask_area_px: 160000,
+          files: { mask: 'cand_01_mask.png', cutout: 'cand_01_cutout.png' },
+        },
+        urls: { mask: 'blob:orig-mask', cutout: 'blob:orig-cutout' },
+        blobs: { mask: origMaskBlob, cutout: origCutoutBlob },
+      }
+
+      const result: SegmentResult = {
+        metadata: {
+          prompt: 'patch',
+          mode: 'text',
+          bbox_input: null,
+          image_size: [800, 600],
+          confidence_threshold: 0.35,
+          crop_padding_px: 12,
+          elapsed_ms: 15,
+          num_candidates: 1,
+          candidates: [candidate.meta],
+        },
+        candidates: [candidate],
+        zipBlob: new Blob(),
+        dispose: vi.fn(),
+      }
+
+      useAppStore.setState({
+        image: { file: imgFile, url: 'blob:img', naturalWidth: 800, naturalHeight: 600 },
+        result,
+        selectedCandidateId: 1,
+        postprocess: createDefaultPostprocess(1),
+      })
+
+      return { imgFile, candidate, result, origCutoutBlob }
+    }
+
+    it('defaults toggles to off, params to defaults, and exportVersion to original', () => {
+      const { postprocess } = useAppStore.getState()
+      expect(postprocess.refineEnabled).toBe(false)
+      expect(postprocess.flattenEnabled).toBe(false)
+      expect(postprocess.refineParams.erodeKernelPx).toBe(3)
+      expect(postprocess.refineParams.dilateKernelPx).toBe(5)
+      expect(postprocess.refineParams.cropPaddingPx).toBe(32)
+      expect(postprocess.exportVersion).toBe('original')
+      expect(postprocess.refinePreview).toBeNull()
+      expect(postprocess.refined).toBeNull()
+      expect(postprocess.flattenPreview).toBeNull()
+      expect(postprocess.flattened).toBeNull()
+    })
+
+    it('preview, apply, and discard for refine edges without mutating original SAM cutout', async () => {
+      const { origCutoutBlob, candidate } = setupImageAndCandidate()
+
+      const mockMatteResult: MatteResult = {
+        metadata: {
+          operation: 'matte',
+          image_size: [800, 600],
+          crop_box_xyxy_px: [90, 90, 510, 510],
+          files: {},
+          warnings: [],
+          elapsed_ms: 50,
+          model_id: 'vitmatte',
+          dtype: 'float32',
+          device: 'cpu',
+          trimap_params: {},
+          crop_padding_px: 32,
+        },
+        urls: {
+          original_mask: 'blob:orig-mask-crop',
+          refined_alpha: 'blob:refined-alpha',
+          refined_cutout: 'blob:refined-cutout',
+        },
+        blobs: {
+          original_mask: new Blob(),
+          refined_alpha: new Blob(),
+          refined_cutout: new Blob(['refined-cutout']),
+        },
+        zipBlob: new Blob(),
+        dispose: vi.fn(),
+      }
+
+      mockApiClient.postprocessMatte = vi.fn().mockResolvedValue(mockMatteResult)
+
+      useAppStore.getState().setRefineEnabled(true)
+      await useAppStore.getState().previewRefine()
+
+      expect(mockApiClient.postprocessMatte).toHaveBeenCalledTimes(1)
+      expect(useAppStore.getState().postprocess.refinePreview).toBe(mockMatteResult)
+      expect(useAppStore.getState().postprocess.refined).toBeNull()
+
+      // Original candidate cutout is untouched
+      expect(candidate.blobs.cutout).toBe(origCutoutBlob)
+
+      // Apply promotes preview to refined
+      await useAppStore.getState().applyRefine()
+      expect(useAppStore.getState().postprocess.refined).toBe(mockMatteResult)
+      expect(useAppStore.getState().postprocess.refinePreview).toBeNull()
+      expect(useAppStore.getState().postprocess.exportVersion).toBe('refined')
+
+      // Discarding a new preview does not clear applied refined
+      const secondPreview: MatteResult = { ...mockMatteResult, dispose: vi.fn() }
+      useAppStore.setState((s) => ({ postprocess: { ...s.postprocess, refinePreview: secondPreview } }))
+
+      useAppStore.getState().discardRefine()
+      expect(secondPreview.dispose).toHaveBeenCalledTimes(1)
+      expect(useAppStore.getState().postprocess.refined).toBe(mockMatteResult)
+      expect(useAppStore.getState().postprocess.exportVersion).toBe('refined')
+    })
+
+    it('preview, apply, and discard for flatten artwork', async () => {
+      setupImageAndCandidate()
+
+      const mockDewarpResult: DewarpResult = {
+        metadata: {
+          operation: 'dewarp',
+          mode: 'perspective',
+          image_size: [800, 600],
+          crop_box_xyxy_px: null,
+          output_size: [400, 400],
+          files: {},
+          warnings: [],
+          elapsed_ms: 30,
+          interpolation: 'linear',
+          geometry: {},
+        },
+        geometry: {},
+        urls: {
+          warped_rgb: 'blob:warped-rgb',
+          warped_alpha: 'blob:warped-alpha',
+          warped_cutout: 'blob:warped-cutout',
+        },
+        blobs: {
+          warped_rgb: new Blob(['warped-rgb']),
+          warped_alpha: new Blob(['warped-alpha']),
+          warped_cutout: new Blob(['warped-cutout']),
+        },
+        zipBlob: new Blob(),
+        dispose: vi.fn(),
+      }
+
+      mockApiClient.postprocessDewarp = vi.fn().mockResolvedValue(mockDewarpResult)
+
+      useAppStore.getState().setFlattenEnabled(true)
+      useAppStore.getState().setFlattenMode('perspective')
+
+      // Fails client validation if < 4 points
+      await useAppStore.getState().previewFlatten()
+      expect(useAppStore.getState().postprocess.flattenStatus).toBe('error')
+      expect(mockApiClient.postprocessDewarp).not.toHaveBeenCalled()
+
+      // Add 4 points inside image bounds
+      useAppStore.getState().addFlattenPoint([100, 100])
+      useAppStore.getState().addFlattenPoint([500, 100])
+      useAppStore.getState().addFlattenPoint([500, 500])
+      useAppStore.getState().addFlattenPoint([100, 500])
+
+      await useAppStore.getState().previewFlatten()
+      expect(mockApiClient.postprocessDewarp).toHaveBeenCalledTimes(1)
+      expect(useAppStore.getState().postprocess.flattenPreview).toBe(mockDewarpResult)
+
+      // Apply promotes to flattened
+      useAppStore.getState().applyFlatten()
+      expect(useAppStore.getState().postprocess.flattened).toBe(mockDewarpResult)
+      expect(useAppStore.getState().postprocess.flattenPreview).toBeNull()
+      expect(useAppStore.getState().postprocess.exportVersion).toBe('flattened')
+    })
+
+    it('resets postprocess slice and disposes URLs on candidate change, new segmentation, or clearImage', async () => {
+      setupImageAndCandidate()
+
+      const disposeRefine = vi.fn()
+      const disposeFlatten = vi.fn()
+
+      useAppStore.setState((s) => ({
+        postprocess: {
+          ...s.postprocess,
+          refined: { dispose: disposeRefine } as any,
+          flattened: { dispose: disposeFlatten } as any,
+          exportVersion: 'flattened',
+        },
+      }))
+
+      // Changing candidate resets slice and disposes
+      useAppStore.getState().selectCandidate(2)
+      expect(disposeRefine).toHaveBeenCalledTimes(1)
+      expect(disposeFlatten).toHaveBeenCalledTimes(1)
+      expect(useAppStore.getState().postprocess.candidateId).toBe(2)
+      expect(useAppStore.getState().postprocess.refined).toBeNull()
+      expect(useAppStore.getState().postprocess.flattened).toBeNull()
+      expect(useAppStore.getState().postprocess.exportVersion).toBe('original')
+
+      // Clearing image resets slice
+      const disposeRefine2 = vi.fn()
+      useAppStore.setState((s) => ({
+        postprocess: { ...s.postprocess, refined: { dispose: disposeRefine2 } as any },
+      }))
+      useAppStore.getState().clearImage()
+      expect(disposeRefine2).toHaveBeenCalledTimes(1)
+      expect(useAppStore.getState().postprocess.refined).toBeNull()
+    })
+
+    it('ordering: flatten then refine sends warped_rgb and warped_alpha to refine', async () => {
+      setupImageAndCandidate()
+
+      const mockWarpedRgb = new Blob(['warped-rgb-data'])
+      const mockWarpedAlpha = new Blob(['warped-alpha-data'])
+      const mockFlattened: DewarpResult = {
+        metadata: {
+          operation: 'dewarp',
+          mode: 'perspective',
+          image_size: [800, 600],
+          crop_box_xyxy_px: null,
+          output_size: [400, 400],
+          files: {},
+          warnings: [],
+          elapsed_ms: 30,
+          interpolation: 'linear',
+          geometry: {},
+        },
+        geometry: {},
+        urls: { warped_rgb: 'blob:wrgb', warped_alpha: 'blob:walpha', warped_cutout: 'blob:wcut' },
+        blobs: { warped_rgb: mockWarpedRgb, warped_alpha: mockWarpedAlpha, warped_cutout: new Blob() },
+        zipBlob: new Blob(),
+        dispose: vi.fn(),
+      }
+
+      useAppStore.setState((s) => ({
+        postprocess: { ...s.postprocess, flattened: mockFlattened, exportVersion: 'flattened' },
+      }))
+
+      const mockMatteResult: MatteResult = {
+        metadata: {
+          operation: 'matte',
+          image_size: [400, 400],
+          crop_box_xyxy_px: [20, 20, 380, 380],
+          files: {},
+          warnings: [],
+          elapsed_ms: 40,
+          model_id: 'vitmatte',
+          dtype: 'float32',
+          device: 'cpu',
+          trimap_params: {},
+          crop_padding_px: 32,
+        },
+        urls: { original_mask: 'm', refined_alpha: 'a', refined_cutout: 'c' },
+        blobs: {
+          original_mask: new Blob(),
+          refined_alpha: new Blob(['matted-alpha']),
+          refined_cutout: new Blob(['matted-cutout']),
+        },
+        zipBlob: new Blob(),
+        dispose: vi.fn(),
+      }
+
+      mockApiClient.postprocessMatte = vi.fn().mockResolvedValue(mockMatteResult)
+
+      // Mock canvas for full cutout composition
+      const composedBlob = new Blob(['composed-matted-cutout'])
+      setCanvasFactory(() => ({
+        width: 400,
+        height: 400,
+        getContext: vi.fn().mockReturnValue({ drawImage: vi.fn(), fillRect: vi.fn() }),
+        convertToBlob: vi.fn().mockResolvedValue(composedBlob),
+      } as any))
+      setImageBitmapLoader(vi.fn().mockResolvedValue({ close: vi.fn() }))
+
+      await useAppStore.getState().previewRefine()
+
+      // Confirms postprocessMatte received the warped RGB and warped Alpha
+      expect(mockApiClient.postprocessMatte).toHaveBeenCalledWith(
+        expect.objectContaining({
+          image: mockWarpedRgb,
+          mask: mockWarpedAlpha,
+        }),
+      )
+
+      // Apply updates flattened version to carry matted alpha
+      await useAppStore.getState().applyRefine()
+      expect(useAppStore.getState().postprocess.exportVersion).toBe('flattened')
+      expect(useAppStore.getState().postprocess.flattened?.blobs.warped_cutout).toBe(composedBlob)
+    })
+
+    it('keeps previous versions on error and falls back exportVersion', async () => {
+      setupImageAndCandidate()
+
+      const previousRefined: MatteResult = {
+        metadata: {
+          operation: 'matte',
+          image_size: [800, 600],
+          crop_box_xyxy_px: [100, 100, 300, 300],
+          files: {},
+          warnings: [],
+          elapsed_ms: 20,
+          model_id: 'v1',
+          dtype: 'f32',
+          device: 'cpu',
+          trimap_params: {},
+          crop_padding_px: 32,
+        },
+        urls: { original_mask: '1', refined_alpha: '2', refined_cutout: '3' },
+        blobs: { original_mask: new Blob(), refined_alpha: new Blob(), refined_cutout: new Blob() },
+        zipBlob: new Blob(),
+        dispose: vi.fn(),
+      }
+
+      useAppStore.setState((s) => ({
+        postprocess: { ...s.postprocess, refined: previousRefined, exportVersion: 'refined' },
+      }))
+
+      mockApiClient.postprocessMatte = vi.fn().mockRejectedValue(new ApiError('out_of_memory', 507, 'GPU OOM'))
+
+      await useAppStore.getState().previewRefine()
+
+      // Keeps previous applied refined version on error
+      expect(useAppStore.getState().postprocess.refineStatus).toBe('error')
+      expect(useAppStore.getState().postprocess.refineError?.kind).toBe('out_of_memory')
+      expect(useAppStore.getState().postprocess.refined).toBe(previousRefined)
+
+      // exportVersion fallback if chosen one is gone
+      useAppStore.setState((s) => ({ postprocess: { ...s.postprocess, refined: null } }))
+      useAppStore.getState().setExportVersion('refined')
+      expect(useAppStore.getState().postprocess.exportVersion).toBe('original')
     })
   })
 })

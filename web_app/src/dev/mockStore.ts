@@ -87,6 +87,9 @@ export const SAMPLE_HEALTH: HealthResponse = {
   qwen_loaded: true,
   prompt_assistant_available: true,
   busy: false,
+  matting_enabled: true,
+  matting_loaded: true,
+  dewarp_available: true,
 }
 
 export function createMockCandidates(): CandidateAssets[] {

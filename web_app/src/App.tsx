@@ -15,6 +15,7 @@ import {
 import { CandidateStrip } from './features/candidates'
 import { CandidatePreviewModal } from './features/preview'
 import { ExportPanel } from './features/export'
+import { PostprocessPanel } from './features/postprocess'
 import { ShortcutsModal, useGlobalShortcuts } from './features/shortcuts'
 import { useAppStore } from './state/store'
 import { initializeMockStore, setPresetState, type PresetName } from './dev/mockStore'
@@ -244,6 +245,9 @@ function MainLayout() {
 
           {/* Confidence Slider */}
           <ThresholdSlider />
+
+          {/* Postprocess Panel (Visible when candidate is selected) */}
+          {selectedCandidateId !== null && <PostprocessPanel />}
 
           {/* Export Panel (Visible when results exist) */}
           {result && <ExportPanel />}

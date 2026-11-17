@@ -2,10 +2,15 @@
  * HTTP client for the Colab API (implements ApiClient with fetch).
  */
 import { parseSegmentZip } from '../zip/parseResult'
+import { parseDewarpZip, parseMatteZip } from '../zip/parsePostprocess'
 import { ApiError } from './errors'
 import type {
   ConnectionConfig,
+  DewarpRequest,
+  DewarpResult,
   HealthResponse,
+  MatteRequest,
+  MatteResult,
   PromptSuggestion,
   SegmentRequest,
   SegmentResult,
@@ -16,9 +21,11 @@ export interface ApiClient {
   health(signal?: AbortSignal): Promise<HealthResponse>
   suggestPrompt(req: SuggestRequest, signal?: AbortSignal): Promise<PromptSuggestion>
   segment(req: SegmentRequest, signal?: AbortSignal): Promise<SegmentResult>
+  postprocessMatte(req: MatteRequest, signal?: AbortSignal): Promise<MatteResult>
+  postprocessDewarp(req: DewarpRequest, signal?: AbortSignal): Promise<DewarpResult>
 }
 
-type EndpointKind = 'health' | 'assistant' | 'segment'
+type EndpointKind = 'health' | 'assistant' | 'segment' | 'matte' | 'dewarp'
 
 function isCloudflareHtml(status: number, contentType: string, bodyText: string): boolean {
   if (status !== 502 && status !== 530 && status !== 524) {
@@ -104,7 +111,17 @@ function handleStatusError(
         detail || 'SAM 3 model is not loaded or unavailable on Colab server.',
       )
     }
+    if (endpoint === 'matte' || endpoint === 'dewarp') {
+      throw new ApiError(
+        'feature_unavailable',
+        503,
+        detail || 'Feature disabled or unavailable on Colab server.',
+      )
+    }
     throw new ApiError('server', 503, detail || 'Service Unavailable.')
+  }
+  if (status === 507) {
+    throw new ApiError('out_of_memory', 507, detail || 'Out of memory during post-processing.')
   }
 
   throw new ApiError('server', status, detail || `Server error (${status}).`)
@@ -260,6 +277,91 @@ export function createApiClient(config: ConnectionConfig): ApiClient {
         async (res: Response) => {
           const blob = await res.blob()
           return parseSegmentZip(blob)
+        },
+      )
+    },
+
+    async postprocessMatte(req: MatteRequest, signal?: AbortSignal): Promise<MatteResult> {
+      const url = `${baseUrl}/api/v1/postprocess/matte`
+      const formData = new FormData()
+      formData.append('image', req.image, req.filename || 'image.png')
+      formData.append('mask', req.mask, req.maskFilename || 'mask.png')
+
+      if (req.erodeKernelPx !== undefined && req.erodeKernelPx !== null) {
+        formData.append('erode_kernel_px', String(req.erodeKernelPx))
+      }
+      if (req.dilateKernelPx !== undefined && req.dilateKernelPx !== null) {
+        formData.append('dilate_kernel_px', String(req.dilateKernelPx))
+      }
+      if (req.erodeIterations !== undefined && req.erodeIterations !== null) {
+        formData.append('erode_iterations', String(req.erodeIterations))
+      }
+      if (req.dilateIterations !== undefined && req.dilateIterations !== null) {
+        formData.append('dilate_iterations', String(req.dilateIterations))
+      }
+      if (req.cropPaddingPx !== undefined && req.cropPaddingPx !== null) {
+        formData.append('crop_padding_px', String(req.cropPaddingPx))
+      }
+      if (req.returnDebug !== undefined && req.returnDebug !== null) {
+        formData.append('return_debug', String(req.returnDebug))
+      }
+
+      const headers: Record<string, string> = {}
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`
+      }
+
+      return executeFetch<MatteResult>(
+        'matte',
+        url,
+        {
+          method: 'POST',
+          headers,
+          body: formData,
+        },
+        signal,
+        async (res: Response) => {
+          const blob = await res.blob()
+          return parseMatteZip(blob)
+        },
+      )
+    },
+
+    async postprocessDewarp(req: DewarpRequest, signal?: AbortSignal): Promise<DewarpResult> {
+      const url = `${baseUrl}/api/v1/postprocess/dewarp`
+      const formData = new FormData()
+      formData.append('image', req.image, req.filename || 'image.png')
+      formData.append('alpha', req.alpha, req.alphaFilename || 'alpha.png')
+      formData.append('mode', req.mode)
+      formData.append('source_points', JSON.stringify(req.sourcePoints))
+
+      if (req.targetPoints !== undefined && req.targetPoints !== null) {
+        formData.append('target_points', JSON.stringify(req.targetPoints))
+      }
+      if (req.outputSize !== undefined && req.outputSize !== null) {
+        formData.append('output_size', JSON.stringify(req.outputSize))
+      }
+      if (req.interpolation !== undefined && req.interpolation !== null) {
+        formData.append('interpolation', req.interpolation)
+      }
+
+      const headers: Record<string, string> = {}
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`
+      }
+
+      return executeFetch<DewarpResult>(
+        'dewarp',
+        url,
+        {
+          method: 'POST',
+          headers,
+          body: formData,
+        },
+        signal,
+        async (res: Response) => {
+          const blob = await res.blob()
+          return parseDewarpZip(blob)
         },
       )
     },

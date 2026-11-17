@@ -49,6 +49,16 @@ export function useGlobalShortcuts({ onOpenShortcuts }: GlobalShortcutsProps) {
           setMode('text')
           break
 
+        case 'p':
+        case 'P': {
+          e.preventDefault()
+          const { selectedCandidateId, postprocess, setFlattenEnabled } = useAppStore.getState()
+          if (selectedCandidateId !== null) {
+            setFlattenEnabled(!postprocess.flattenEnabled)
+          }
+          break
+        }
+
         case '?':
           e.preventDefault()
           onOpenShortcuts()
