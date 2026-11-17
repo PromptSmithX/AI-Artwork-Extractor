@@ -144,4 +144,45 @@ describe('SvgFlattenOverlay', () => {
     // 50,50 -> 350,50 -> 350,250 -> 50,250
     expect(polygon?.getAttribute('points')).toBe('50,50 350,50 350,250 50,250')
   })
+
+  it('renders 4 labelled corners and re-orders on drag end in auto mode', () => {
+    const onAddPoint = vi.fn()
+    const onSourcePointsChange = vi.fn()
+
+    render(
+      <SvgFlattenOverlay
+        displayWidth={400}
+        displayHeight={300}
+        naturalWidth={800}
+        naturalHeight={600}
+        scale={0.5}
+        mode="auto"
+        sourcePoints={[
+          [100, 100],
+          [700, 100],
+          [700, 500],
+          [100, 500],
+        ]}
+        targetPoints={[]}
+        onSourcePointsChange={onSourcePointsChange}
+        onAddPoint={onAddPoint}
+      />,
+    )
+
+    expect(screen.getByText('TL')).toBeInTheDocument()
+    expect(screen.getByText('TR')).toBeInTheDocument()
+    expect(screen.getByText('BR')).toBeInTheDocument()
+    expect(screen.getByText('BL')).toBeInTheDocument()
+
+    // Drag TL point
+    const handle = screen.getByText('TL').parentElement!
+    fireEvent.pointerDown(handle, { button: 0, clientX: 50, clientY: 50, pointerId: 1 })
+
+    const svg = screen.getByTestId('svg-flatten-overlay')
+    fireEvent.pointerMove(svg, { clientX: 60, clientY: 60 })
+
+    // Release drag -> should re-order clockwise
+    fireEvent.pointerUp(handle, { pointerId: 1 })
+    expect(onSourcePointsChange).toHaveBeenCalled()
+  })
 })

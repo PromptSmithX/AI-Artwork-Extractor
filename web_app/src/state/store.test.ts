@@ -727,8 +727,8 @@ describe('useAppStore', () => {
 
       mockApiClient.postprocessDewarp = vi.fn().mockResolvedValue(mockDewarpResult)
 
-      useAppStore.getState().setFlattenEnabled(true)
       useAppStore.getState().setFlattenMode('perspective')
+      useAppStore.getState().setFlattenEnabled(true)
 
       // Fails client validation if < 4 points
       await useAppStore.getState().previewFlatten()
@@ -764,10 +764,14 @@ describe('useAppStore', () => {
           refined: { dispose: disposeRefine } as any,
           flattened: { dispose: disposeFlatten } as any,
           exportVersion: 'flattened',
+          refineEnabled: true,
+          flattenEnabled: true,
+          flattenMode: 'tps',
+          refineParams: { ...s.postprocess.refineParams, erodeKernelPx: 7 },
         },
       }))
 
-      // Changing candidate resets slice and disposes
+      // Changing candidate resets slice and disposes, but keeps user preferences
       useAppStore.getState().selectCandidate(2)
       expect(disposeRefine).toHaveBeenCalledTimes(1)
       expect(disposeFlatten).toHaveBeenCalledTimes(1)
@@ -775,8 +779,12 @@ describe('useAppStore', () => {
       expect(useAppStore.getState().postprocess.refined).toBeNull()
       expect(useAppStore.getState().postprocess.flattened).toBeNull()
       expect(useAppStore.getState().postprocess.exportVersion).toBe('original')
+      expect(useAppStore.getState().postprocess.refineEnabled).toBe(true)
+      expect(useAppStore.getState().postprocess.flattenEnabled).toBe(true)
+      expect(useAppStore.getState().postprocess.flattenMode).toBe('tps')
+      expect(useAppStore.getState().postprocess.refineParams.erodeKernelPx).toBe(7)
 
-      // Clearing image resets slice
+      // Clearing image resets slice to defaults
       const disposeRefine2 = vi.fn()
       useAppStore.setState((s) => ({
         postprocess: { ...s.postprocess, refined: { dispose: disposeRefine2 } as any },
@@ -784,6 +792,9 @@ describe('useAppStore', () => {
       useAppStore.getState().clearImage()
       expect(disposeRefine2).toHaveBeenCalledTimes(1)
       expect(useAppStore.getState().postprocess.refined).toBeNull()
+      expect(useAppStore.getState().postprocess.refineEnabled).toBe(false)
+      expect(useAppStore.getState().postprocess.flattenEnabled).toBe(false)
+      expect(useAppStore.getState().postprocess.flattenMode).toBe('auto')
     })
 
     it('ordering: flatten then refine sends warped_rgb and warped_alpha to refine', async () => {
@@ -1105,6 +1116,439 @@ describe('useAppStore', () => {
       useAppStore.setState((s) => ({ postprocess: { ...s.postprocess, refined: null } }))
       useAppStore.getState().setExportVersion('refined')
       expect(useAppStore.getState().postprocess.exportVersion).toBe('original')
+    })
+
+    describe('automatic flatten & candidate workflows (W5-B)', () => {
+      const setupTwoCandidates = () => {
+        const imgFile = new File(['img-content'], 'patch.png', { type: 'image/png' })
+        const origMaskBlob1 = new Blob(['mask-1'], { type: 'image/png' })
+        const origCutoutBlob1 = new Blob(['cutout-1'], { type: 'image/png' })
+        const origMaskBlob2 = new Blob(['mask-2'], { type: 'image/png' })
+        const origCutoutBlob2 = new Blob(['cutout-2'], { type: 'image/png' })
+
+        const cand1: CandidateAssets = {
+          meta: {
+            id: 1,
+            score: 0.95,
+            bbox_xyxy_px: [100, 100, 500, 500],
+            crop_box_xyxy_px: [90, 90, 510, 510],
+            mask_area_px: 160000,
+            files: { mask: 'cand_01_mask.png', cutout: 'cand_01_cutout.png' },
+          },
+          urls: { mask: 'blob:mask-1', cutout: 'blob:cutout-1' },
+          blobs: { mask: origMaskBlob1, cutout: origCutoutBlob1 },
+        }
+
+        const cand2: CandidateAssets = {
+          meta: {
+            id: 2,
+            score: 0.90,
+            bbox_xyxy_px: [150, 150, 450, 450],
+            crop_box_xyxy_px: [140, 140, 460, 460],
+            mask_area_px: 90000,
+            files: { mask: 'cand_02_mask.png', cutout: 'cand_02_cutout.png' },
+          },
+          urls: { mask: 'blob:mask-2', cutout: 'blob:cutout-2' },
+          blobs: { mask: origMaskBlob2, cutout: origCutoutBlob2 },
+        }
+
+        const result: SegmentResult = {
+          metadata: {
+            prompt: 'patch',
+            mode: 'text',
+            bbox_input: null,
+            image_size: [800, 600],
+            confidence_threshold: 0.35,
+            crop_padding_px: 12,
+            elapsed_ms: 15,
+            num_candidates: 2,
+            candidates: [cand1.meta, cand2.meta],
+          },
+          candidates: [cand1, cand2],
+          zipBlob: new Blob(),
+          dispose: vi.fn(),
+        }
+
+        useAppStore.setState({
+          image: { file: imgFile, url: 'blob:img', naturalWidth: 800, naturalHeight: 600 },
+          result,
+          selectedCandidateId: 1,
+          postprocess: createDefaultPostprocess(1),
+        })
+
+        const mockDewarpResult: DewarpResult = {
+          metadata: {
+            operation: 'dewarp',
+            mode: 'auto_perspective',
+            image_size: [800, 600],
+            crop_box_xyxy_px: null,
+            output_size: [400, 400],
+            files: {},
+            warnings: [],
+            elapsed_ms: 30,
+            interpolation: 'linear',
+            geometry: {},
+            auto_detection: {
+              method: 'approx_poly',
+              rectangularity: 0.98,
+              warnings: [],
+              source_points: [[100, 100], [500, 100], [500, 500], [100, 500]],
+            },
+          },
+          geometry: {},
+          auto_detection: {
+            method: 'approx_poly',
+            rectangularity: 0.98,
+            warnings: [],
+            source_points: [[100, 100], [500, 100], [500, 500], [100, 500]],
+          },
+          urls: {
+            warped_rgb: 'blob:wrgb',
+            warped_alpha: 'blob:walpha',
+            warped_cutout: 'blob:wcut',
+          },
+          blobs: {
+            warped_rgb: new Blob(['wrgb']),
+            warped_alpha: new Blob(['walpha']),
+            warped_cutout: new Blob(['wcut']),
+          },
+          zipBlob: new Blob(),
+          dispose: vi.fn(),
+        }
+
+        mockApiClient.postprocessDewarp = vi.fn().mockResolvedValue(mockDewarpResult)
+
+        return { cand1, cand2, mockDewarpResult }
+      }
+
+      it('auto-trigger fires on candidate select when toggle on + auto mode', async () => {
+        const { mockDewarpResult } = setupTwoCandidates()
+        useAppStore.getState().setFlattenEnabled(true)
+        useAppStore.getState().setFlattenMode('auto')
+
+        vi.mocked(mockApiClient.postprocessDewarp!).mockClear()
+
+        // Select candidate 2 -> should auto-trigger previewFlatten
+        useAppStore.getState().selectCandidate(2)
+
+        expect(mockApiClient.postprocessDewarp).toHaveBeenCalledTimes(1)
+        expect(mockApiClient.postprocessDewarp).toHaveBeenCalledWith(
+          expect.objectContaining({
+            mode: 'auto_perspective',
+          }),
+          expect.any(AbortSignal),
+        )
+
+        // Wait for previewFlatten to settle
+        await Promise.resolve()
+        const state = useAppStore.getState().postprocess
+        expect(state.candidateId).toBe(2)
+        expect(state.points.source).toEqual([[100, 100], [500, 100], [500, 500], [100, 500]])
+        expect(state.autoDetection?.method).toBe('approx_poly')
+        expect(state.flattenPreview).toBe(mockDewarpResult)
+      })
+
+      it('does not fire auto-trigger when toggle off or mode != auto', () => {
+        setupTwoCandidates()
+        vi.mocked(mockApiClient.postprocessDewarp!).mockClear()
+
+        // Toggle off
+        useAppStore.getState().setFlattenEnabled(false)
+        useAppStore.getState().setFlattenMode('auto')
+        useAppStore.getState().selectCandidate(2)
+        expect(mockApiClient.postprocessDewarp).not.toHaveBeenCalled()
+
+        // Mode != auto (perspective)
+        useAppStore.getState().setFlattenMode('perspective')
+        useAppStore.getState().setFlattenEnabled(true)
+        vi.mocked(mockApiClient.postprocessDewarp!).mockClear()
+        useAppStore.getState().selectCandidate(1)
+        expect(mockApiClient.postprocessDewarp).not.toHaveBeenCalled()
+      })
+
+      it('preferences persist across candidate change and new segmentation', async () => {
+        setupTwoCandidates()
+
+        useAppStore.getState().setRefineEnabled(true)
+        useAppStore.getState().setFlattenEnabled(true)
+        useAppStore.getState().setFlattenMode('perspective')
+        useAppStore.getState().setRefineParams({ erodeKernelPx: 9 })
+
+        // Change candidate
+        useAppStore.getState().selectCandidate(2)
+        let pp = useAppStore.getState().postprocess
+        expect(pp.refineEnabled).toBe(true)
+        expect(pp.flattenEnabled).toBe(true)
+        expect(pp.flattenMode).toBe('perspective')
+        expect(pp.refineParams.erodeKernelPx).toBe(9)
+
+        // New segmentation
+        vi.mocked(mockApiClient.segment!).mockResolvedValue({
+          metadata: {
+            prompt: 'patch',
+            mode: 'text',
+            bbox_input: null,
+            image_size: [800, 600],
+            confidence_threshold: 0.35,
+            crop_padding_px: 12,
+            elapsed_ms: 10,
+            num_candidates: 0,
+            candidates: [],
+          },
+          candidates: [],
+          zipBlob: new Blob(),
+          dispose: vi.fn(),
+        })
+
+        await useAppStore.getState().runSegmentation()
+        pp = useAppStore.getState().postprocess
+        expect(pp.refineEnabled).toBe(true)
+        expect(pp.flattenEnabled).toBe(true)
+        expect(pp.flattenMode).toBe('perspective')
+        expect(pp.refineParams.erodeKernelPx).toBe(9)
+      })
+
+      it('stale response ignored + disposed when candidate changes mid-flight', async () => {
+        setupTwoCandidates()
+        useAppStore.getState().setFlattenEnabled(true)
+        useAppStore.getState().setFlattenMode('auto')
+
+        let resolveCand1: (res: DewarpResult) => void
+        const cand1Promise = new Promise<DewarpResult>((resolve) => {
+          resolveCand1 = resolve
+        })
+
+        const cand1Dispose = vi.fn()
+        const cand1Result: DewarpResult = {
+          metadata: {
+            operation: 'dewarp',
+            mode: 'auto_perspective',
+            image_size: [800, 600],
+            crop_box_xyxy_px: null,
+            output_size: [400, 400],
+            files: {},
+            warnings: [],
+            elapsed_ms: 30,
+            interpolation: 'linear',
+            geometry: {},
+          },
+          geometry: {},
+          urls: { warped_rgb: '1', warped_alpha: '2', warped_cutout: '3' },
+          blobs: { warped_rgb: new Blob(), warped_alpha: new Blob(), warped_cutout: new Blob() },
+          zipBlob: new Blob(),
+          dispose: cand1Dispose,
+        }
+
+        vi.mocked(mockApiClient.postprocessDewarp!)
+          .mockReturnValueOnce(cand1Promise)
+          .mockResolvedValueOnce({
+            metadata: {
+              operation: 'dewarp',
+              mode: 'auto_perspective',
+              image_size: [800, 600],
+              crop_box_xyxy_px: null,
+              output_size: [400, 400],
+              files: {},
+              warnings: [],
+              elapsed_ms: 30,
+              interpolation: 'linear',
+              geometry: {},
+            },
+            geometry: {},
+            urls: { warped_rgb: 'cand2', warped_alpha: 'cand2', warped_cutout: 'cand2' },
+            blobs: { warped_rgb: new Blob(), warped_alpha: new Blob(), warped_cutout: new Blob() },
+            zipBlob: new Blob(),
+            dispose: vi.fn(),
+          })
+
+        // Trigger for candidate 1
+        const p1 = useAppStore.getState().previewFlatten()
+
+        // Switch to candidate 2 mid-flight
+        useAppStore.getState().selectCandidate(2)
+
+        // Resolve candidate 1
+        resolveCand1!(cand1Result)
+        await p1
+
+        // Stale result for candidate 1 must be disposed and not applied
+        expect(cand1Dispose).toHaveBeenCalledTimes(1)
+        expect(useAppStore.getState().postprocess.candidateId).toBe(2)
+      })
+
+      it('abort does not produce an error', async () => {
+        setupTwoCandidates()
+        useAppStore.getState().setFlattenEnabled(true)
+        useAppStore.getState().setFlattenMode('auto')
+
+        // Mock fetch that throws AbortError
+        vi.mocked(mockApiClient.postprocessDewarp!).mockImplementation(
+          () =>
+            new Promise((_, reject) => {
+              const err = new DOMException('The operation was aborted', 'AbortError')
+              reject(err)
+            }),
+        )
+
+        await useAppStore.getState().previewFlatten()
+
+        const state = useAppStore.getState().postprocess
+        expect(state.flattenStatus).not.toBe('error')
+        expect(state.flattenError).toBeNull()
+      })
+
+      it('manual CCW clicks become clockwise', () => {
+        setupTwoCandidates()
+        useAppStore.getState().setFlattenMode('perspective')
+
+        // Add 4 points in counter-clockwise order: TL -> BL -> BR -> TR
+        useAppStore.getState().addFlattenPoint([100, 100])
+        useAppStore.getState().addFlattenPoint([100, 400])
+        useAppStore.getState().addFlattenPoint([400, 400])
+        useAppStore.getState().addFlattenPoint([400, 100])
+
+        const pts = useAppStore.getState().postprocess.points.source
+        expect(pts).toEqual([
+          [100, 100], // TL
+          [400, 100], // TR
+          [400, 400], // BR
+          [100, 400], // BL
+        ])
+      })
+
+      it('non-convex blocks preview', async () => {
+        setupTwoCandidates()
+        useAppStore.getState().setFlattenMode('perspective')
+        vi.mocked(mockApiClient.postprocessDewarp!).mockClear()
+
+        // Place concave quad
+        useAppStore.setState((s) => ({
+          postprocess: {
+            ...s.postprocess,
+            points: {
+              source: [
+                [100, 100],
+                [400, 100],
+                [150, 150], // concave
+                [100, 400],
+              ],
+              target: [],
+            },
+          },
+        }))
+
+        await useAppStore.getState().previewFlatten()
+
+        expect(useAppStore.getState().postprocess.flattenStatus).toBe('error')
+        expect(useAppStore.getState().postprocess.flattenError?.kind).toBe('validation')
+        expect(mockApiClient.postprocessDewarp).not.toHaveBeenCalled()
+      })
+
+      it('rotate 90 cycles start and re-previews', async () => {
+        const { mockDewarpResult } = setupTwoCandidates()
+        useAppStore.getState().setFlattenMode('perspective')
+
+        const initialPoints: [number, number][] = [
+          [100, 100], // TL
+          [400, 100], // TR
+          [400, 400], // BR
+          [100, 400], // BL
+        ]
+
+        useAppStore.setState((s) => ({
+          postprocess: {
+            ...s.postprocess,
+            points: { source: initialPoints, target: [] },
+            flattenPreview: mockDewarpResult,
+          },
+        }))
+
+        vi.mocked(mockApiClient.postprocessDewarp!).mockClear()
+
+        await useAppStore.getState().rotateFlattenPoints()
+
+        // Rotated by 1: TR -> BR -> BL -> TL
+        expect(useAppStore.getState().postprocess.points.source).toEqual([
+          [400, 100],
+          [400, 400],
+          [100, 400],
+          [100, 100],
+        ])
+
+        // Re-previewed with rotated points
+        expect(mockApiClient.postprocessDewarp).toHaveBeenCalledWith(
+          expect.objectContaining({
+            mode: 'perspective',
+            sourcePoints: [
+              [400, 100],
+              [400, 400],
+              [100, 400],
+              [100, 100],
+            ],
+          }),
+          expect.any(AbortSignal),
+        )
+      })
+
+      it('drag after auto switches next preview to perspective with edited points', async () => {
+        setupTwoCandidates()
+        useAppStore.getState().setFlattenMode('auto')
+
+        // First preview in auto mode
+        await useAppStore.getState().previewFlatten()
+        expect(useAppStore.getState().postprocess.pointsEdited).toBe(false)
+        expect(mockApiClient.postprocessDewarp).toHaveBeenLastCalledWith(
+          expect.objectContaining({ mode: 'auto_perspective' }),
+          expect.any(AbortSignal),
+        )
+
+        // User drags a corner
+        const editedPoints: [number, number][] = [
+          [110, 110],
+          [500, 100],
+          [500, 500],
+          [100, 500],
+        ]
+        useAppStore.getState().setFlattenPoints({ source: editedPoints })
+        expect(useAppStore.getState().postprocess.pointsEdited).toBe(true)
+
+        // Next preview sends perspective mode with edited points
+        await useAppStore.getState().previewFlatten()
+        expect(mockApiClient.postprocessDewarp).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            mode: 'perspective',
+            sourcePoints: editedPoints,
+          }),
+          expect.any(AbortSignal),
+        )
+
+        // "Dò lại" resets to auto request
+        await useAppStore.getState().redetectAutoQuad()
+        expect(useAppStore.getState().postprocess.pointsEdited).toBe(false)
+        expect(mockApiClient.postprocessDewarp).toHaveBeenLastCalledWith(
+          expect.objectContaining({ mode: 'auto_perspective' }),
+          expect.any(AbortSignal),
+        )
+      })
+
+      it('422 auto error keeps previous versions', async () => {
+        setupTwoCandidates()
+        useAppStore.getState().setFlattenEnabled(true)
+        useAppStore.getState().setFlattenMode('auto')
+
+        vi.mocked(mockApiClient.postprocessDewarp!).mockRejectedValue(
+          new ApiError('validation', 422, 'mask too small for automatic quad detection (need >= 64 px)'),
+        )
+
+        await useAppStore.getState().previewFlatten()
+
+        const state = useAppStore.getState().postprocess
+        expect(state.flattenStatus).toBe('error')
+        expect(state.flattenError?.status).toBe(422)
+        expect(state.flattenError?.detail).toContain('mask too small')
+        expect(state.exportVersion).toBe('original')
+        expect(state.flattenPreview).toBeNull()
+      })
     })
   })
 })

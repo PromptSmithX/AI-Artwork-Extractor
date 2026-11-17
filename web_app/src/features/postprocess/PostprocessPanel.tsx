@@ -8,6 +8,7 @@ import { Tabs } from '../../components/Tabs'
 import { BackgroundToggle, type PreviewBackground } from '../preview/BackgroundToggle'
 import { CompareSlider } from '../preview/CompareSlider'
 import type { FlattenMode } from '../../core/types'
+import { isConvexQuad } from './quadOrder'
 
 export interface PostprocessPanelProps {
   className?: string
@@ -42,8 +43,10 @@ export const PostprocessPanel: React.FC<PostprocessPanelProps> = ({
   const previewFlatten = useAppStore((s) => s.previewFlatten)
   const applyFlatten = useAppStore((s) => s.applyFlatten)
   const discardFlatten = useAppStore((s) => s.discardFlatten)
+  const rotateFlattenPoints = useAppStore((s) => s.rotateFlattenPoints)
+  const redetectAutoQuad = useAppStore((s) => s.redetectAutoQuad)
 
-  const { showApiErrorToast } = useToast()
+  const { showToast, showApiErrorToast } = useToast()
 
   const [refineTab, setRefineTab] = useState<RefinePreviewTab>('compare')
   const [flattenTab, setFlattenTab] = useState<FlattenPreviewTab>('cutout')
@@ -88,9 +91,28 @@ export const PostprocessPanel: React.FC<PostprocessPanelProps> = ({
 
   useEffect(() => {
     if (postprocess.flattenError) {
-      showApiErrorToast(postprocess.flattenError.kind, postprocess.flattenError.detail)
+      if (
+        postprocess.flattenMode === 'auto' &&
+        postprocess.flattenError.status === 422
+      ) {
+        const detail = postprocess.flattenError.detail
+        const message = detail
+          ? `Không tự dò được 4 góc từ mask này — hãy dùng chế độ Perspective hoặc Mesh (TPS). ${detail}`
+          : 'Không tự dò được 4 góc từ mask này — hãy dùng chế độ Perspective hoặc Mesh (TPS).'
+        showToast({
+          kind: 'error',
+          message,
+        })
+      } else {
+        showApiErrorToast(postprocess.flattenError.kind, postprocess.flattenError.detail)
+      }
     }
-  }, [postprocess.flattenError, showApiErrorToast])
+  }, [postprocess.flattenError, postprocess.flattenMode, showApiErrorToast, showToast])
+
+  const isPerspectiveOrAuto =
+    postprocess.flattenMode === 'perspective' || postprocess.flattenMode === 'auto'
+  const has4Corners = postprocess.points.source.length === 4
+  const isNonConvex = isPerspectiveOrAuto && has4Corners && !isConvexQuad(postprocess.points.source)
 
   if (!result || selectedCandidateId === null) {
     return null
@@ -424,12 +446,108 @@ export const PostprocessPanel: React.FC<PostprocessPanelProps> = ({
               value={postprocess.flattenMode}
               onChange={setFlattenMode}
               options={[
+                { value: 'auto', label: 'Auto' },
                 { value: 'perspective', label: 'Perspective' },
                 { value: 'tps', label: 'Mesh (TPS)' },
               ]}
             />
 
-            {postprocess.flattenMode === 'perspective' ? (
+            {postprocess.flattenMode === 'auto' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <p style={{ fontSize: '11px', color: 'var(--text-secondary)', margin: 0 }}>
+                  Tự dò 4 góc từ mask của candidate (phù hợp patch/badge phẳng bị chụp nghiêng). Kiểm tra preview rồi bấm Apply.
+                </p>
+
+                {postprocess.autoDetection && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                    <span
+                      data-testid="auto-detection-badge"
+                      style={{
+                        fontSize: '10px',
+                        padding: '2px 6px',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'rgba(16, 185, 129, 0.15)',
+                        color: '#10b981',
+                        fontWeight: 600,
+                      }}
+                    >
+                      {`Tự dò: ${postprocess.autoDetection.method} · ${Math.round(postprocess.autoDetection.rectangularity * 100)}%`}
+                    </span>
+                  </div>
+                )}
+
+                {postprocess.autoDetection?.warnings && postprocess.autoDetection.warnings.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                    {postprocess.autoDetection.warnings.map((warn, i) => (
+                      <div
+                        key={i}
+                        data-testid="auto-detection-warning"
+                        style={{ fontSize: '11px', color: '#f59e0b', fontStyle: 'italic' }}
+                      >
+                        {warn}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {postprocess.points.source.length === 4 ? (
+                  <div style={{ fontSize: '11px', color: 'var(--accent-primary)', fontWeight: 500 }}>
+                    {postprocess.pointsEdited ? 'Đã chỉnh: 4 / 4 góc' : 'Đã dò: 4 / 4 góc'}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: '11px', color: 'var(--accent-primary)', fontWeight: 500 }}>
+                    Đã đặt: {postprocess.points.source.length} / 4 góc
+                  </div>
+                )}
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                  <div>
+                    <label style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>Width (px)</label>
+                    <input
+                      type="number"
+                      placeholder="Auto"
+                      value={postprocess.outputSize?.[0] ?? ''}
+                      onChange={(e) => {
+                        const val = parseInt(e.target.value)
+                        setFlattenOutputSize(val > 0 ? [val, postprocess.outputSize?.[1] || val] : null)
+                      }}
+                      style={{
+                        width: '100%',
+                        padding: '3px 6px',
+                        borderRadius: 'var(--radius-sm)',
+                        border: '1px solid var(--border-default)',
+                        background: 'var(--bg-canvas)',
+                        color: 'var(--text-primary)',
+                        fontSize: '11px',
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: '10px', color: 'var(--text-secondary)' }}>Height (px)</label>
+                    <input
+                      type="number"
+                      placeholder="Auto"
+                      value={postprocess.outputSize?.[1] ?? ''}
+                      onChange={(e) => {
+                        const val = parseInt(e.target.value)
+                        setFlattenOutputSize(val > 0 ? [postprocess.outputSize?.[0] || val, val] : null)
+                      }}
+                      style={{
+                        width: '100%',
+                        padding: '3px 6px',
+                        borderRadius: 'var(--radius-sm)',
+                        border: '1px solid var(--border-default)',
+                        background: 'var(--bg-canvas)',
+                        color: 'var(--text-primary)',
+                        fontSize: '11px',
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {postprocess.flattenMode === 'perspective' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                 <p style={{ fontSize: '11px', color: 'var(--text-secondary)', margin: 0 }}>
                   Click 4 góc trên canvas theo thứ tự: TL (Trên-Trái) → TR (Trên-Phải) → BR (Dưới-Phải) → BL (Dưới-Trái).
@@ -482,7 +600,9 @@ export const PostprocessPanel: React.FC<PostprocessPanelProps> = ({
                   </div>
                 </div>
               </div>
-            ) : (
+            )}
+
+            {postprocess.flattenMode === 'tps' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                 <p style={{ fontSize: '11px', color: 'var(--text-secondary)', margin: 0 }}>
                   Đặt các điểm điều khiển (N ≥ 4) trên vùng cong và khung phẳng tương ứng.
@@ -540,8 +660,46 @@ export const PostprocessPanel: React.FC<PostprocessPanelProps> = ({
               </div>
             )}
 
-            {/* Point operation buttons: Undo, Reset */}
-            <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>
+            {isNonConvex && (
+              <div
+                data-testid="concave-quad-warning"
+                style={{
+                  fontSize: '11px',
+                  color: '#f59e0b',
+                  background: 'rgba(245, 158, 11, 0.1)',
+                  padding: '4px 8px',
+                  borderRadius: 'var(--radius-sm)',
+                  border: '1px solid rgba(245, 158, 11, 0.3)',
+                }}
+              >
+                4 góc tạo thành hình lõm/suy biến — hãy kéo lại góc
+              </div>
+            )}
+
+            {/* Point operation buttons: Xoay 90°, Dò lại, Undo, Reset, Preview */}
+            <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+              {(postprocess.flattenMode === 'perspective' || postprocess.flattenMode === 'auto') && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={postprocess.points.source.length !== 4 || isFlattening}
+                  onClick={rotateFlattenPoints}
+                >
+                  Xoay 90°
+                </Button>
+              )}
+
+              {postprocess.flattenMode === 'auto' && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={isFlattening}
+                  onClick={redetectAutoQuad}
+                >
+                  Dò lại
+                </Button>
+              )}
+
               <Button
                 size="sm"
                 variant="ghost"
@@ -561,6 +719,11 @@ export const PostprocessPanel: React.FC<PostprocessPanelProps> = ({
               <Button
                 size="sm"
                 variant="primary"
+                disabled={
+                  isNonConvex ||
+                  (postprocess.flattenMode === 'perspective' && postprocess.points.source.length !== 4) ||
+                  (postprocess.flattenMode === 'tps' && postprocess.points.source.length < 4)
+                }
                 loading={postprocess.flattenStatus === 'loading'}
                 onClick={previewFlatten}
               >

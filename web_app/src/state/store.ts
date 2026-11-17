@@ -12,6 +12,7 @@ import {
 } from '../core/export/fullCutout'
 import { boxToNormCxCyWh, isUsableBox } from '../core/geometry/box'
 import type {
+  AutoDetection,
   BoxXYXY,
   ConnectionConfig,
   DewarpResult,
@@ -25,6 +26,7 @@ import type {
   ScopePreference,
   SegmentResult,
 } from '../core/types'
+import { isConvexQuad, orderQuadClockwise, rotateQuadStart } from '../features/postprocess/quadOrder'
 
 export type RequestStatus = 'idle' | 'loading' | 'success' | 'error'
 
@@ -44,6 +46,8 @@ export interface PostprocessState {
     source: [number, number][]
     target: [number, number][]
   }
+  pointsEdited?: boolean
+  autoDetection?: AutoDetection | null
   outputSize: [number, number] | null
   flattenPreview: DewarpResult | null
   flattened: DewarpResult | null
@@ -62,23 +66,33 @@ export const defaultRefineParams: RefineParams = {
   cropPaddingPx: 32,
 }
 
-export function createDefaultPostprocess(candidateId: number | null = null): PostprocessState {
+export function createDefaultPostprocess(
+  candidateId: number | null = null,
+  preserved?: {
+    refineEnabled?: boolean
+    flattenEnabled?: boolean
+    flattenMode?: FlattenMode
+    refineParams?: RefineParams
+  },
+): PostprocessState {
   return {
     candidateId,
-    refineEnabled: false,
-    flattenEnabled: false,
-    refineParams: { ...defaultRefineParams },
+    refineEnabled: preserved?.refineEnabled ?? false,
+    flattenEnabled: preserved?.flattenEnabled ?? false,
+    refineParams: preserved?.refineParams ? { ...preserved.refineParams } : { ...defaultRefineParams },
     refinePreview: null,
     refined: null,
     refineStatus: 'idle',
     refineError: null,
     refineStartedAt: null,
 
-    flattenMode: 'perspective',
+    flattenMode: preserved?.flattenMode ?? 'auto',
     points: {
       source: [],
       target: [],
     },
+    pointsEdited: false,
+    autoDetection: null,
     outputSize: null,
     flattenPreview: null,
     flattened: null,
@@ -161,7 +175,10 @@ export interface AppState {
   discardRefine: () => void
 
   setFlattenMode: (mode: FlattenMode) => void
-  setFlattenPoints: (points: { source?: [number, number][]; target?: [number, number][] }) => void
+  setFlattenPoints: (
+    points: { source?: [number, number][]; target?: [number, number][] },
+    options?: { orderClockwise?: boolean },
+  ) => void
   addFlattenPoint: (point: [number, number], targetPoint?: [number, number]) => void
   undoFlattenPoint: () => void
   resetFlattenPoints: () => void
@@ -170,6 +187,8 @@ export interface AppState {
   previewFlatten: () => Promise<void>
   applyFlatten: () => void
   discardFlatten: () => void
+  rotateFlattenPoints: () => Promise<void>
+  redetectAutoQuad: () => Promise<void>
 
   setExportVersion: (version: ExportVersion) => void
   resetPostprocess: () => void
@@ -241,6 +260,8 @@ export function setImageDimensionReader(reader: ImageDimensionReader | null): vo
 }
 
 let activeAbortController: AbortController | null = null
+let flattenAbortController: AbortController | null = null
+let flattenRequestId = 0
 
 export const useAppStore = create<AppState>()((set, get) => ({
   connection: loadConnectionConfig(),
@@ -312,6 +333,11 @@ export const useAppStore = create<AppState>()((set, get) => ({
     const prevResult = get().result
     const prevPostprocess = get().postprocess
 
+    if (flattenAbortController) {
+      flattenAbortController.abort()
+      flattenAbortController = null
+    }
+
     if (prevImage?.url) {
       URL.revokeObjectURL(prevImage.url)
     }
@@ -360,6 +386,11 @@ export const useAppStore = create<AppState>()((set, get) => ({
     const prevImage = get().image
     const prevResult = get().result
     const prevPostprocess = get().postprocess
+
+    if (flattenAbortController) {
+      flattenAbortController.abort()
+      flattenAbortController = null
+    }
 
     if (prevImage?.url) {
       URL.revokeObjectURL(prevImage.url)
@@ -507,6 +538,18 @@ export const useAppStore = create<AppState>()((set, get) => ({
     prevPostprocess?.flattenPreview?.dispose()
     prevPostprocess?.flattened?.dispose()
 
+    if (flattenAbortController) {
+      flattenAbortController.abort()
+      flattenAbortController = null
+    }
+
+    const preserved = {
+      refineEnabled: prevPostprocess.refineEnabled,
+      flattenEnabled: prevPostprocess.flattenEnabled,
+      flattenMode: prevPostprocess.flattenMode,
+      refineParams: { ...prevPostprocess.refineParams },
+    }
+
     if (activeAbortController) {
       activeAbortController.abort()
     }
@@ -519,7 +562,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       segmentError: null,
       segmentStartedAt: Date.now(),
       selectedCandidateId: null,
-      postprocess: createDefaultPostprocess(null),
+      postprocess: createDefaultPostprocess(null, preserved),
     })
 
     try {
@@ -588,14 +631,30 @@ export const useAppStore = create<AppState>()((set, get) => ({
   selectCandidate: (id: number | null) => {
     const current = get().postprocess
     if (current.candidateId !== id) {
+      if (flattenAbortController) {
+        flattenAbortController.abort()
+        flattenAbortController = null
+      }
       current.refinePreview?.dispose()
       current.refined?.dispose()
       current.flattenPreview?.dispose()
       current.flattened?.dispose()
+
+      const preserved = {
+        refineEnabled: current.refineEnabled,
+        flattenEnabled: current.flattenEnabled,
+        flattenMode: current.flattenMode,
+        refineParams: { ...current.refineParams },
+      }
+
       set({
         selectedCandidateId: id,
-        postprocess: createDefaultPostprocess(id),
+        postprocess: createDefaultPostprocess(id, preserved),
       })
+
+      if (id !== null && preserved.flattenEnabled && preserved.flattenMode === 'auto') {
+        get().previewFlatten()
+      }
     } else {
       set({ selectedCandidateId: id })
     }
@@ -606,7 +665,14 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   setFlattenEnabled: (enabled: boolean) => {
+    if (!enabled && flattenAbortController) {
+      flattenAbortController.abort()
+      flattenAbortController = null
+    }
     set((s) => ({ postprocess: { ...s.postprocess, flattenEnabled: enabled } }))
+    if (enabled && get().postprocess.flattenMode === 'auto' && get().selectedCandidateId !== null) {
+      get().previewFlatten()
+    }
   },
 
   setRefineParams: (params: Partial<RefineParams>) => {
@@ -823,35 +889,71 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   setFlattenMode: (mode: FlattenMode) => {
+    if (mode !== 'auto' && flattenAbortController) {
+      flattenAbortController.abort()
+      flattenAbortController = null
+    }
     set((s) => ({ postprocess: { ...s.postprocess, flattenMode: mode } }))
+    if (mode === 'auto' && get().postprocess.flattenEnabled && get().selectedCandidateId !== null) {
+      get().previewFlatten()
+    }
   },
 
-  setFlattenPoints: (points: { source?: [number, number][]; target?: [number, number][] }) => {
-    set((s) => ({
-      postprocess: {
-        ...s.postprocess,
-        points: {
-          source: points.source ?? s.postprocess.points.source,
-          target: points.target ?? s.postprocess.points.target,
+  setFlattenPoints: (
+    points: { source?: [number, number][]; target?: [number, number][] },
+    options?: { orderClockwise?: boolean },
+  ) => {
+    set((s) => {
+      let newSource = points.source ?? s.postprocess.points.source
+      if (
+        options?.orderClockwise &&
+        newSource.length === 4 &&
+        (s.postprocess.flattenMode === 'perspective' || s.postprocess.flattenMode === 'auto')
+      ) {
+        try {
+          newSource = orderQuadClockwise(newSource)
+        } catch {
+          // ignore
+        }
+      }
+      const isAuto = s.postprocess.flattenMode === 'auto'
+      const isEditingSource = points.source !== undefined
+      return {
+        postprocess: {
+          ...s.postprocess,
+          points: {
+            source: newSource,
+            target: points.target ?? s.postprocess.points.target,
+          },
+          pointsEdited: isAuto && isEditingSource ? true : s.postprocess.pointsEdited,
         },
-      },
-    }))
+      }
+    })
   },
 
   addFlattenPoint: (point: [number, number], targetPoint?: [number, number]) => {
     set((s) => {
       const mode = s.postprocess.flattenMode
-      if (mode === 'perspective') {
+      if (mode === 'perspective' || mode === 'auto') {
         if (s.postprocess.points.source.length >= 4) {
           return s
+        }
+        let nextSource = [...s.postprocess.points.source, point]
+        if (nextSource.length === 4) {
+          try {
+            nextSource = orderQuadClockwise(nextSource)
+          } catch {
+            // ignore
+          }
         }
         return {
           postprocess: {
             ...s.postprocess,
             points: {
               ...s.postprocess.points,
-              source: [...s.postprocess.points.source, point],
+              source: nextSource,
             },
+            pointsEdited: mode === 'auto' ? true : s.postprocess.pointsEdited,
           },
         }
       } else {
@@ -928,6 +1030,13 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   previewFlatten: async () => {
+    if (flattenAbortController) {
+      flattenAbortController.abort()
+      flattenAbortController = null
+    }
+    flattenRequestId++
+    const currentRequestId = flattenRequestId
+
     const { image, result, selectedCandidateId, connection, postprocess } = get()
     if (!image) {
       const err = new ApiError('validation', 422, 'Cannot flatten without an image.')
@@ -942,7 +1051,16 @@ export const useAppStore = create<AppState>()((set, get) => ({
       return
     }
 
-    if (postprocess.flattenMode === 'perspective') {
+    let apiMode: 'perspective' | 'tps' | 'auto_perspective'
+    if (postprocess.flattenMode === 'auto') {
+      apiMode = postprocess.pointsEdited ? 'perspective' : 'auto_perspective'
+    } else if (postprocess.flattenMode === 'perspective') {
+      apiMode = 'perspective'
+    } else {
+      apiMode = 'tps'
+    }
+
+    if (apiMode === 'perspective') {
       if (postprocess.points.source.length !== 4) {
         const err = new ApiError('validation', 422, 'Perspective mode requires exactly 4 corner points (TL, TR, BR, BL).')
         set((s) => ({ postprocess: { ...s.postprocess, flattenStatus: 'error', flattenError: err } }))
@@ -955,7 +1073,12 @@ export const useAppStore = create<AppState>()((set, get) => ({
           return
         }
       }
-    } else {
+      if (!isConvexQuad(postprocess.points.source)) {
+        const err = new ApiError('validation', 422, '4 góc tạo thành hình lõm/suy biến — hãy kéo lại góc.')
+        set((s) => ({ postprocess: { ...s.postprocess, flattenStatus: 'error', flattenError: err } }))
+        return
+      }
+    } else if (apiMode === 'tps') {
       if (postprocess.points.source.length < 4) {
         const err = new ApiError('validation', 422, 'TPS mode requires at least 4 control points.')
         set((s) => ({ postprocess: { ...s.postprocess, flattenStatus: 'error', flattenError: err } }))
@@ -979,6 +1102,10 @@ export const useAppStore = create<AppState>()((set, get) => ({
         }
       }
     }
+
+    const controller = new AbortController()
+    flattenAbortController = controller
+    const currentCandidateId = selectedCandidateId
 
     set((s) => ({
       postprocess: {
@@ -1011,30 +1138,86 @@ export const useAppStore = create<AppState>()((set, get) => ({
         throw new ApiError('validation', 422, 'Candidate mask is missing.')
       }
 
-      const res = await client.postprocessDewarp({
-        image: image.file,
-        alpha: alphaBlob,
-        mode: postprocess.flattenMode,
-        sourcePoints: postprocess.points.source,
-        targetPoints: postprocess.flattenMode === 'tps' ? postprocess.points.target : undefined,
-        outputSize: postprocess.outputSize ?? undefined,
-      })
+      const res = await client.postprocessDewarp(
+        {
+          image: image.file,
+          alpha: alphaBlob,
+          mode: apiMode,
+          sourcePoints: apiMode === 'auto_perspective' ? undefined : postprocess.points.source,
+          targetPoints: apiMode === 'tps' ? postprocess.points.target : undefined,
+          outputSize: postprocess.outputSize ?? undefined,
+        },
+        controller.signal,
+      )
+
+      const isStale =
+        flattenRequestId !== currentRequestId ||
+        get().selectedCandidateId !== currentCandidateId ||
+        controller.signal.aborted
+
+      if (isStale) {
+        res.dispose()
+        return
+      }
+
+      if (flattenAbortController === controller) {
+        flattenAbortController = null
+      }
 
       const prevPreview = get().postprocess.flattenPreview
       if (prevPreview) {
         prevPreview.dispose()
       }
 
-      set((s) => ({
-        postprocess: {
-          ...s.postprocess,
-          flattenPreview: res,
-          flattenStatus: 'success',
-          flattenError: null,
-          flattenStartedAt: null,
-        },
-      }))
+      const autoDet =
+        res.auto_detection ||
+        (res.geometry?.auto_detection as AutoDetection) ||
+        res.metadata?.auto_detection ||
+        null
+
+      set((s) => {
+        let newSourcePoints = s.postprocess.points.source
+        if (apiMode === 'auto_perspective' && autoDet?.source_points) {
+          newSourcePoints = autoDet.source_points
+        }
+        return {
+          postprocess: {
+            ...s.postprocess,
+            points: {
+              ...s.postprocess.points,
+              source: newSourcePoints,
+            },
+            pointsEdited: apiMode === 'auto_perspective' ? false : s.postprocess.pointsEdited,
+            autoDetection: autoDet ?? s.postprocess.autoDetection,
+            flattenPreview: res,
+            flattenStatus: 'success',
+            flattenError: null,
+            flattenStartedAt: null,
+          },
+        }
+      })
     } catch (err: unknown) {
+      const wasAborted =
+        controller.signal.aborted ||
+        (err as Error)?.name === 'AbortError' ||
+        (err instanceof DOMException && err.name === 'AbortError')
+
+      if (flattenAbortController === controller) {
+        flattenAbortController = null
+      }
+
+      if (wasAborted) {
+        // Aborted requests must not set an error status or show a toast
+        return
+      }
+
+      if (
+        flattenRequestId !== currentRequestId ||
+        get().selectedCandidateId !== currentCandidateId
+      ) {
+        return
+      }
+
       set((s) => ({
         postprocess: {
           ...s.postprocess,
@@ -1087,6 +1270,37 @@ export const useAppStore = create<AppState>()((set, get) => ({
         },
       }
     })
+  },
+
+  rotateFlattenPoints: async () => {
+    const currentPts = get().postprocess.points.source
+    if (currentPts.length !== 4) return
+    const rotated = rotateQuadStart(currentPts, 1)
+
+    set((s) => ({
+      postprocess: {
+        ...s.postprocess,
+        points: {
+          ...s.postprocess.points,
+          source: rotated,
+        },
+        pointsEdited: s.postprocess.flattenMode === 'auto' ? true : s.postprocess.pointsEdited,
+      },
+    }))
+
+    if (get().postprocess.flattenPreview) {
+      await get().previewFlatten()
+    }
+  },
+
+  redetectAutoQuad: async () => {
+    set((s) => ({
+      postprocess: {
+        ...s.postprocess,
+        pointsEdited: false,
+      },
+    }))
+    await get().previewFlatten()
   },
 
   setExportVersion: (version: ExportVersion) => {

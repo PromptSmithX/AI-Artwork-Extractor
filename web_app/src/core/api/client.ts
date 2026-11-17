@@ -333,10 +333,14 @@ export function createApiClient(config: ConnectionConfig): ApiClient {
       formData.append('image', req.image, req.filename || 'image.png')
       formData.append('alpha', req.alpha, req.alphaFilename || 'alpha.png')
       formData.append('mode', req.mode)
-      formData.append('source_points', JSON.stringify(req.sourcePoints))
 
-      if (req.targetPoints !== undefined && req.targetPoints !== null) {
-        formData.append('target_points', JSON.stringify(req.targetPoints))
+      if (req.mode !== 'auto_perspective') {
+        if (req.sourcePoints !== undefined && req.sourcePoints !== null) {
+          formData.append('source_points', JSON.stringify(req.sourcePoints))
+        }
+        if (req.targetPoints !== undefined && req.targetPoints !== null) {
+          formData.append('target_points', JSON.stringify(req.targetPoints))
+        }
       }
       if (req.outputSize !== undefined && req.outputSize !== null) {
         formData.append('output_size', JSON.stringify(req.outputSize))
