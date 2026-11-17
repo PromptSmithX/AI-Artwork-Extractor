@@ -158,6 +158,7 @@ export interface AppState {
   setScopePreference: (scope: ScopePreference) => void
   setConfidenceThreshold: (value: number) => void
   askAssistant: () => Promise<void>
+  autoExtract: () => Promise<void>
   /** Puts an alternative/suggested prompt into the prompt field. Never runs SAM. */
   usePrompt: (prompt: string) => void
   runSegmentation: () => Promise<void>
@@ -454,11 +455,6 @@ export const useAppStore = create<AppState>()((set, get) => ({
     }
 
     const trimmedReq = (userRequest || '').trim()
-    if (!trimmedReq) {
-      const err = new ApiError('validation', 422, 'User request cannot be empty.')
-      set({ suggestStatus: 'error', suggestError: err })
-      return
-    }
 
     set({ suggestStatus: 'loading', suggestError: null })
 
@@ -485,6 +481,33 @@ export const useAppStore = create<AppState>()((set, get) => ({
         suggestStatus: 'error',
         suggestError: err instanceof ApiError ? err : new ApiError('server', null, String(err)),
       })
+    }
+  },
+
+  autoExtract: async () => {
+    const { image, suggestStatus, segmentStatus } = get()
+
+    if (suggestStatus === 'loading' || segmentStatus === 'loading') {
+      return
+    }
+
+    if (!image) {
+      const err = new ApiError('validation', 422, 'Cannot request prompt suggestion without an image.')
+      set({ suggestStatus: 'error', suggestError: err })
+      return
+    }
+
+    await get().askAssistant()
+
+    const { suggestStatus: newStatus, suggestion } = get()
+    if (newStatus !== 'success' || !suggestion) {
+      return
+    }
+
+    const trimmedSamPrompt = (suggestion.sam_prompt || '').trim()
+    if (trimmedSamPrompt && !suggestion.needs_clarification) {
+      set({ mode: 'text', prompt: suggestion.sam_prompt })
+      await get().runSegmentation()
     }
   },
 

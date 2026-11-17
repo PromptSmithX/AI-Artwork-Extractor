@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useState } from 'react'
 import type { ScopePreference } from '../../core/types'
 import { ApiError } from '../../core/api/errors'
 import { useAppStore } from '../../state/store'
@@ -17,12 +17,18 @@ export const PromptAssistant: React.FC<PromptAssistantProps> = ({ className = ''
   const scopePreference = useAppStore((s) => s.scopePreference)
   const setScopePreference = useAppStore((s) => s.setScopePreference)
   const suggestStatus = useAppStore((s) => s.suggestStatus)
+  const segmentStatus = useAppStore((s) => s.segmentStatus)
   const askAssistant = useAppStore((s) => s.askAssistant)
+  const autoExtract = useAppStore((s) => s.autoExtract)
   const health = useAppStore((s) => s.health)
   const { showToast, showApiErrorToast } = useToast()
 
+  const [isAutoExtracting, setIsAutoExtracting] = useState(false)
+
   const isAvailable = health?.prompt_assistant_available ?? true
-  const isLoading = suggestStatus === 'loading'
+  const isSuggesting = suggestStatus === 'loading'
+  const isSegmenting = segmentStatus === 'loading'
+  const isBusy = isSuggesting || isSegmenting
 
   const handleAsk = async () => {
     if (!image) {
@@ -34,17 +40,14 @@ export const PromptAssistant: React.FC<PromptAssistantProps> = ({ className = ''
       return
     }
 
-    if (!userRequest.trim()) {
-      showToast({
-        title: 'Chưa nhập mô tả',
-        message: 'Vui lòng nhập yêu cầu của bạn bằng tiếng Việt.',
-        kind: 'warning',
-      })
-      return
-    }
+    if (isBusy) return
 
     try {
       await askAssistant()
+      const err = useAppStore.getState().suggestError
+      if (err) {
+        showApiErrorToast(err.kind, err.detail || err.message)
+      }
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         showApiErrorToast(err.kind, err.detail || err.message)
@@ -55,6 +58,43 @@ export const PromptAssistant: React.FC<PromptAssistantProps> = ({ className = ''
           kind: 'error',
         })
       }
+    }
+  }
+
+  const handleAutoExtract = async () => {
+    if (!image) {
+      showToast({
+        title: 'Chưa có ảnh',
+        message: 'Vui lòng upload ảnh sản phẩm trước khi tự tách artwork.',
+        kind: 'warning',
+      })
+      return
+    }
+
+    if (isBusy) return
+
+    setIsAutoExtracting(true)
+    try {
+      await autoExtract()
+      const sError = useAppStore.getState().suggestError
+      const segError = useAppStore.getState().segmentError
+      if (sError) {
+        showApiErrorToast(sError.kind, sError.detail || sError.message)
+      } else if (segError) {
+        showApiErrorToast(segError.kind, segError.detail || segError.message)
+      }
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        showApiErrorToast(err.kind, err.detail || err.message)
+      } else {
+        showToast({
+          title: 'Lỗi',
+          message: err instanceof Error ? err.message : 'Đã có lỗi xảy ra',
+          kind: 'error',
+        })
+      }
+    } finally {
+      setIsAutoExtracting(false)
     }
   }
 
@@ -97,8 +137,8 @@ export const PromptAssistant: React.FC<PromptAssistantProps> = ({ className = ''
           rows={3}
           value={userRequest}
           onChange={(e) => setUserRequest(e.target.value)}
-          placeholder='Ví dụ: "Lấy toàn bộ patch vuông ở ngực áo, bao gồm viền vải thêu"'
-          disabled={isLoading}
+          placeholder="Để trống để AI tự chọn artwork, hoặc mô tả thứ cần tách"
+          disabled={isBusy}
           style={{
             width: '100%',
             resize: 'vertical',
@@ -109,12 +149,12 @@ export const PromptAssistant: React.FC<PromptAssistantProps> = ({ className = ''
         />
       </div>
 
-      {/* Scope Preference Select & Button */}
+      {/* Scope Preference Select & Action Buttons */}
       <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
         <select
           value={scopePreference}
           onChange={(e) => setScopePreference(e.target.value as ScopePreference)}
-          disabled={isLoading}
+          disabled={isBusy}
           style={{ flex: 1, fontSize: '11px', height: '28px' }}
         >
           <option value="auto">Phạm vi: Tự động (Auto)</option>
@@ -124,10 +164,25 @@ export const PromptAssistant: React.FC<PromptAssistantProps> = ({ className = ''
         </select>
 
         <Button
+          variant="primary"
+          size="sm"
+          loading={isAutoExtracting || (isBusy && isAutoExtracting)}
+          disabled={!image || isBusy}
+          onClick={handleAutoExtract}
+          icon={
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <polygon points="5 3 19 12 5 21 5 3"/>
+            </svg>
+          }
+        >
+          Tự tách
+        </Button>
+
+        <Button
           variant="secondary"
           size="sm"
-          loading={isLoading}
-          disabled={!image || !userRequest.trim()}
+          loading={isSuggesting && !isAutoExtracting}
+          disabled={!image || isBusy}
           onClick={handleAsk}
           icon={
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">

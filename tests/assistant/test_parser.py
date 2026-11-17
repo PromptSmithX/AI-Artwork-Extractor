@@ -259,3 +259,65 @@ def test_vietnamese_fields_allowed_with_english_sam_prompt():
     assert sug.location_hint == "góc trên bên phải"
     assert sug.reason == "Yêu cầu tách toàn bộ miếng vá có hoa đỏ"
 
+
+def test_validate_suggestion_direct_cases():
+    """Direct tests for validate_suggestion function."""
+    from server_reference.prompt_assistant_common import validate_suggestion
+    from server_reference.schemas import PromptSuggestion, Scope
+
+    # 1. Valid suggestion passes
+    valid = PromptSuggestion(
+        target_description="Valid patch",
+        scope=Scope.ENTIRE_PATCH,
+        sam_prompt="embroidered patch",
+        alternative_prompts=["cloth patch", "badge"],
+        needs_clarification=False,
+    )
+    result = validate_suggestion(valid)
+    assert result.sam_prompt == "embroidered patch"
+    assert result.alternative_prompts == ["cloth patch", "badge"]
+
+    # 2. Non-ASCII alternatives dropped, duplicates removed, capped at 3
+    with_alts = PromptSuggestion(
+        target_description="Patch",
+        scope=Scope.ENTIRE_PATCH,
+        sam_prompt="patch",
+        alternative_prompts=["alt1", "alt2"],
+        needs_clarification=False,
+    )
+    with_alts.alternative_prompts = ["hoa đỏ", "alt1", "alt2", "alt1", "alt3", "alt4"]
+    res_alts = validate_suggestion(with_alts)
+    assert res_alts.alternative_prompts == ["alt1", "alt2", "alt3"]
+
+    # 3. Empty sam_prompt raises when needs_clarification is False
+    empty_prompt = PromptSuggestion(
+        target_description="Patch",
+        scope=Scope.ENTIRE_PATCH,
+        sam_prompt="",
+        needs_clarification=False,
+    )
+    with pytest.raises(PromptAssistantOutputError, match="sam_prompt cannot be empty"):
+        validate_suggestion(empty_prompt)
+
+    # 4. Non-ASCII sam_prompt raises when needs_clarification is False
+    non_ascii = PromptSuggestion(
+        target_description="Patch",
+        scope=Scope.ENTIRE_PATCH,
+        sam_prompt="hoa thêu",
+        needs_clarification=False,
+    )
+    with pytest.raises(PromptAssistantOutputError, match="must be in English"):
+        validate_suggestion(non_ascii)
+
+    # 5. Empty sam_prompt allowed when needs_clarification is True
+    clarify = PromptSuggestion(
+        target_description="Multiple patches",
+        scope=Scope.UNKNOWN,
+        sam_prompt="",
+        needs_clarification=True,
+        clarification_question="Which patch?",
+    )
+    res_clarify = validate_suggestion(clarify)
+    assert res_clarify.sam_prompt == ""
+    assert res_clarify.needs_clarification is True
+
