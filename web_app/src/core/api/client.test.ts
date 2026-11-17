@@ -342,6 +342,68 @@ describe('createApiClient', () => {
       expect(res).toBe(mockResult)
     })
 
+    it('postprocessDewarp in auto_perspective mode sends mode=auto_perspective and no points', async () => {
+      const mockResult = { metadata: { operation: 'dewarp' }, geometry: {}, urls: {}, blobs: {}, zipBlob: new Blob(), dispose: vi.fn() }
+      vi.spyOn(postprocessParser, 'parseDewarpZip').mockResolvedValue(mockResult as any)
+
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(new Blob(['fake-zip']), {
+          status: 200,
+          headers: { 'content-type': 'application/zip' },
+        }),
+      )
+      globalThis.fetch = fetchMock
+
+      const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'my-token', timeoutMs: 5000 })
+      const res = await client.postprocessDewarp({
+        image: new Blob(['img']),
+        alpha: new Blob(['alpha']),
+        mode: 'auto_perspective',
+        interpolation: 'cubic',
+      })
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const [url, init] = fetchMock.mock.calls[0]
+      expect(url).toBe('http://localhost:8000/api/v1/postprocess/dewarp')
+      const formData: FormData = init.body
+      expect(formData.get('image')).toBeInstanceOf(Blob)
+      expect(formData.get('alpha')).toBeInstanceOf(Blob)
+      expect(formData.get('mode')).toBe('auto_perspective')
+      expect(formData.get('source_points')).toBeNull()
+      expect(formData.get('target_points')).toBeNull()
+      expect(formData.get('interpolation')).toBe('cubic')
+      expect(res).toBe(mockResult)
+    })
+
+    it('postprocessDewarp in perspective mode sends source_points', async () => {
+      const mockResult = { metadata: { operation: 'dewarp' }, geometry: {}, urls: {}, blobs: {}, zipBlob: new Blob(), dispose: vi.fn() }
+      vi.spyOn(postprocessParser, 'parseDewarpZip').mockResolvedValue(mockResult as any)
+
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(new Blob(['fake-zip']), {
+          status: 200,
+          headers: { 'content-type': 'application/zip' },
+        }),
+      )
+      globalThis.fetch = fetchMock
+
+      const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'my-token', timeoutMs: 5000 })
+      const res = await client.postprocessDewarp({
+        image: new Blob(['img']),
+        alpha: new Blob(['alpha']),
+        mode: 'perspective',
+        sourcePoints: [[0, 0], [100, 0], [100, 100], [0, 100]],
+      })
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const [, init] = fetchMock.mock.calls[0]
+      const formData: FormData = init.body
+      expect(formData.get('mode')).toBe('perspective')
+      expect(formData.get('source_points')).toBe(JSON.stringify([[0, 0], [100, 0], [100, 100], [0, 100]]))
+      expect(formData.get('target_points')).toBeNull()
+      expect(res).toBe(mockResult)
+    })
+
     it('maps 500 to server', async () => {
       setupResponse(500, JSON.stringify({ detail: 'Internal crash' }))
       const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'token', timeoutMs: 5000 })

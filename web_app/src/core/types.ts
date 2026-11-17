@@ -131,6 +131,13 @@ export interface MatteMetadata {
   crop_padding_px: number
 }
 
+export interface AutoDetection {
+  method: 'approx_poly' | 'min_area_rect'
+  rectangularity: number
+  warnings: string[]
+  source_points: [number, number][]
+}
+
 export interface DewarpMetadata {
   operation: string
   mode: string
@@ -142,6 +149,7 @@ export interface DewarpMetadata {
   elapsed_ms: number
   interpolation: string
   geometry: Record<string, unknown>
+  auto_detection?: AutoDetection
 }
 
 export interface MatteRequest {
@@ -162,8 +170,8 @@ export interface DewarpRequest {
   filename?: string
   alpha: Blob
   alphaFilename?: string
-  mode: 'perspective' | 'tps'
-  sourcePoints: [number, number][]
+  mode: 'perspective' | 'tps' | 'auto_perspective'
+  sourcePoints?: [number, number][]
   targetPoints?: [number, number][]
   outputSize?: [number, number]
   interpolation?: 'linear' | 'cubic'
@@ -194,6 +202,8 @@ export type DewarpFileKey = 'warped_rgb' | 'warped_alpha' | 'warped_cutout'
 export interface DewarpResult {
   metadata: DewarpMetadata
   geometry: Record<string, unknown>
+  auto_detection?: AutoDetection
+  autoDetection?: AutoDetection
   urls: {
     warped_rgb: string
     warped_alpha: string
@@ -209,7 +219,7 @@ export interface DewarpResult {
 }
 
 export type ExportVersion = 'original' | 'refined' | 'flattened'
-export type FlattenMode = 'perspective' | 'tps'
+export type FlattenMode = 'auto' | 'perspective' | 'tps'
 
 export interface RefineParams {
   erodeKernelPx: number

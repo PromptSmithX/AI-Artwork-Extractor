@@ -1,5 +1,6 @@
 import React, { useRef, useState, useCallback, useMemo } from 'react'
 import type { FlattenMode } from '../../core/types'
+import { orderQuadClockwise } from './quadOrder'
 
 export interface SvgFlattenOverlayProps {
   displayWidth: number
@@ -13,6 +14,7 @@ export interface SvgFlattenOverlayProps {
   onSourcePointsChange: (points: [number, number][]) => void
   onTargetPointsChange?: (points: [number, number][]) => void
   onAddPoint: (sourcePoint: [number, number], targetPoint?: [number, number]) => void
+  onDragEnd?: () => void
 }
 
 type DragTarget =
@@ -33,6 +35,7 @@ export const SvgFlattenOverlay: React.FC<SvgFlattenOverlayProps> = ({
   onSourcePointsChange,
   onTargetPointsChange,
   onAddPoint,
+  onDragEnd,
 }) => {
   const svgRef = useRef<SVGSVGElement>(null)
   const [activeDrag, setActiveDrag] = useState<DragTarget | null>(null)
@@ -56,7 +59,7 @@ export const SvgFlattenOverlay: React.FC<SvgFlattenOverlayProps> = ({
     if (e.button !== 0) return
     const pt = getSvgPoint(e)
 
-    if (mode === 'perspective') {
+    if (mode === 'perspective' || mode === 'auto') {
       if (sourcePoints.length < 4) {
         onAddPoint([pt.naturalX, pt.naturalY])
       }
@@ -100,6 +103,7 @@ export const SvgFlattenOverlay: React.FC<SvgFlattenOverlayProps> = ({
 
   const handlePointerUp = (e: React.PointerEvent) => {
     if (activeDrag) {
+      const wasSourceDrag = activeDrag.type === 'source'
       try {
         if (typeof (e.target as Element).releasePointerCapture === 'function') {
           ;(e.target as Element).releasePointerCapture(e.pointerId)
@@ -108,6 +112,20 @@ export const SvgFlattenOverlay: React.FC<SvgFlattenOverlayProps> = ({
         // ignore
       }
       setActiveDrag(null)
+
+      if (
+        wasSourceDrag &&
+        (mode === 'perspective' || mode === 'auto') &&
+        sourcePoints.length === 4
+      ) {
+        try {
+          const ordered = orderQuadClockwise(sourcePoints)
+          onSourcePointsChange(ordered)
+        } catch {
+          // ignore
+        }
+      }
+      onDragEnd?.()
     }
   }
 
@@ -155,8 +173,8 @@ export const SvgFlattenOverlay: React.FC<SvgFlattenOverlayProps> = ({
         zIndex: 10,
       }}
     >
-      {/* PERSPECTIVE MODE */}
-      {mode === 'perspective' && (
+      {/* PERSPECTIVE OR AUTO MODE */}
+      {(mode === 'perspective' || mode === 'auto') && (
         <g>
           {/* Outline / Quad */}
           {sourcePoints.length >= 2 && (

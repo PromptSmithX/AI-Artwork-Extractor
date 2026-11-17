@@ -8,6 +8,7 @@ import type {
   DewarpMetadata,
   MatteResult,
   MatteMetadata,
+  AutoDetection,
 } from '../types'
 
 export async function parseMatteZip(zipBlob: Blob): Promise<MatteResult> {
@@ -184,6 +185,13 @@ export async function parseDewarpZip(zipBlob: Blob): Promise<DewarpResult> {
     }
   }
 
+  let autoDetection: AutoDetection | undefined = undefined
+  if (geometry && typeof geometry === 'object' && geometry.auto_detection) {
+    autoDetection = geometry.auto_detection as AutoDetection
+  } else if (metadata && typeof metadata === 'object' && metadata.auto_detection) {
+    autoDetection = metadata.auto_detection as AutoDetection
+  }
+
   const createdUrls: string[] = []
   const urls: DewarpResult['urls'] = {
     warped_rgb: '',
@@ -230,6 +238,8 @@ export async function parseDewarpZip(zipBlob: Blob): Promise<DewarpResult> {
   return {
     metadata,
     geometry,
+    auto_detection: autoDetection,
+    autoDetection,
     urls,
     blobs,
     zipBlob,

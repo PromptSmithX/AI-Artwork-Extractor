@@ -105,6 +105,62 @@ describe('parsePostprocess', () => {
 
       result.dispose()
       expect(revokeSpy).toHaveBeenCalledTimes(3)
+      expect(result.auto_detection).toBeUndefined()
+    })
+
+    it('parses auto_detection from geometry.json or falls back to metadata.json', async () => {
+      const mockAutoDetection = {
+        method: 'approx_poly' as const,
+        rectangularity: 0.965,
+        warnings: ['test warning'],
+        source_points: [[10, 10], [90, 10], [90, 80], [10, 80]] as [number, number][],
+      }
+
+      const mockMeta: DewarpMetadata = {
+        operation: 'dewarp',
+        mode: 'auto_perspective',
+        image_size: [1000, 800],
+        crop_box_xyxy_px: null,
+        output_size: [600, 400],
+        files: {
+          warped_rgb: 'warped_rgb.png',
+          warped_alpha: 'warped_alpha.png',
+          warped_cutout: 'warped_cutout.png',
+          geometry: 'geometry.json',
+        },
+        warnings: [],
+        elapsed_ms: 50.0,
+        interpolation: 'linear',
+        geometry: {},
+      }
+
+      // Case 1: auto_detection in geometry.json
+      const zip1 = new JSZip()
+      zip1.file('metadata.json', JSON.stringify(mockMeta))
+      zip1.file('geometry.json', JSON.stringify({ auto_detection: mockAutoDetection }))
+      zip1.file('warped_rgb.png', new Uint8Array([1]))
+      zip1.file('warped_alpha.png', new Uint8Array([2]))
+      zip1.file('warped_cutout.png', new Uint8Array([3]))
+
+      const zipBlob1 = await zip1.generateAsync({ type: 'blob' })
+      const res1 = await parseDewarpZip(zipBlob1)
+      expect(res1.auto_detection).toEqual(mockAutoDetection)
+      expect(res1.autoDetection).toEqual(mockAutoDetection)
+      res1.dispose()
+
+      // Case 2: auto_detection in metadata.json fallback
+      const zip2 = new JSZip()
+      const metaWithAuto = { ...mockMeta, auto_detection: mockAutoDetection }
+      zip2.file('metadata.json', JSON.stringify(metaWithAuto))
+      zip2.file('warped_rgb.png', new Uint8Array([1]))
+      zip2.file('warped_alpha.png', new Uint8Array([2]))
+      zip2.file('warped_cutout.png', new Uint8Array([3]))
+
+      const zipBlob2 = await zip2.generateAsync({ type: 'blob' })
+      const res2 = await parseDewarpZip(zipBlob2)
+      expect(res2.auto_detection).toEqual(mockAutoDetection)
+      expect(res2.autoDetection).toEqual(mockAutoDetection)
+      res2.dispose()
     })
 
     it('throws error if metadata.json is missing in dewarp ZIP', async () => {

@@ -130,4 +130,118 @@ describe('PostprocessPanel', () => {
     expect(postprocess.points.target).toHaveLength(9)
     expect(postprocess.outputSize).toEqual([200, 200])
   })
+
+  it('renders 3 flatten mode options: Auto, Perspective, Mesh (TPS)', () => {
+    useAppStore.setState({ selectedCandidateId: 0 })
+    useAppStore.getState().setFlattenEnabled(true)
+
+    render(
+      <ToastProvider>
+        <PostprocessPanel />
+      </ToastProvider>,
+    )
+
+    expect(screen.getByRole('radio', { name: 'Auto' })).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: 'Perspective' })).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: 'Mesh (TPS)' })).toBeInTheDocument()
+    expect(
+      screen.getByText(/Tự dò 4 góc từ mask của candidate \(phù hợp patch\/badge phẳng bị chụp nghiêng\)\. Kiểm tra preview rồi bấm Apply\./i),
+    ).toBeInTheDocument()
+  })
+
+  it('renders auto badge and warnings when autoDetection is present', () => {
+    useAppStore.setState({
+      selectedCandidateId: 0,
+      postprocess: {
+        ...createDefaultPostprocess(0),
+        flattenEnabled: true,
+        flattenMode: 'auto',
+        autoDetection: {
+          method: 'approx_poly',
+          rectangularity: 0.97,
+          warnings: ['shape is not a clear quadrilateral; result is mostly a rotation/deskew - adjust the corners or use Mesh (TPS)'],
+          source_points: [[10, 10], [100, 10], [100, 100], [10, 100]],
+        },
+      },
+    })
+
+    render(
+      <ToastProvider>
+        <PostprocessPanel />
+      </ToastProvider>,
+    )
+
+    expect(screen.getByTestId('auto-detection-badge')).toHaveTextContent('Tự dò: approx_poly · 97%')
+    expect(screen.getByTestId('auto-detection-warning')).toHaveTextContent(
+      'shape is not a clear quadrilateral; result is mostly a rotation/deskew - adjust the corners or use Mesh (TPS)',
+    )
+  })
+
+  it('disables Preview flatten and shows inline warning for concave quad', () => {
+    useAppStore.setState({
+      selectedCandidateId: 0,
+      postprocess: {
+        ...createDefaultPostprocess(0),
+        flattenEnabled: true,
+        flattenMode: 'perspective',
+        points: {
+          source: [
+            [100, 100],
+            [400, 100],
+            [150, 150], // reflex vertex makes quad concave
+            [100, 300],
+          ],
+          target: [],
+        },
+      },
+    })
+
+    render(
+      <ToastProvider>
+        <PostprocessPanel />
+      </ToastProvider>,
+    )
+
+    expect(
+      screen.getByText('4 góc tạo thành hình lõm/suy biến — hãy kéo lại góc'),
+    ).toBeInTheDocument()
+    const previewBtn = screen.getByRole('button', { name: /Preview flatten/i })
+    expect(previewBtn).toBeDisabled()
+  })
+
+  it('renders Xoay 90° and Dò lại buttons in the right modes', () => {
+    useAppStore.setState({ selectedCandidateId: 0 })
+    useAppStore.getState().setFlattenEnabled(true)
+    useAppStore.getState().setFlattenMode('auto')
+
+    const { rerender } = render(
+      <ToastProvider>
+        <PostprocessPanel />
+      </ToastProvider>,
+    )
+
+    // In Auto mode: both Xoay 90° and Dò lại are present
+    expect(screen.getByRole('button', { name: 'Xoay 90°' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Dò lại' })).toBeInTheDocument()
+
+    // In Perspective mode: Xoay 90° is present, Dò lại is NOT
+    useAppStore.getState().setFlattenMode('perspective')
+    rerender(
+      <ToastProvider>
+        <PostprocessPanel />
+      </ToastProvider>,
+    )
+    expect(screen.getByRole('button', { name: 'Xoay 90°' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Dò lại' })).toBeNull()
+
+    // In TPS mode: neither is present
+    useAppStore.getState().setFlattenMode('tps')
+    rerender(
+      <ToastProvider>
+        <PostprocessPanel />
+      </ToastProvider>,
+    )
+    expect(screen.queryByRole('button', { name: 'Xoay 90°' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Dò lại' })).toBeNull()
+  })
 })
