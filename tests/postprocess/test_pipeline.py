@@ -231,3 +231,39 @@ def test_dewarp_invalid_mode_raises():
 
     with pytest.raises(ValueError, match="Unsupported mode"):
         run_dewarp(img, alpha, mode="cylinder", source_points=src_points)
+
+
+def test_dewarp_auto_perspective():
+    """Verify run_dewarp with mode='auto_perspective' on a tilted quad image."""
+    import json
+    import cv2
+
+    img = Image.new("RGB", (200, 200), color=(100, 150, 200))
+    alpha = np.zeros((200, 200), dtype=np.uint8)
+
+    pts = np.array([[30, 25], [170, 40], [150, 175], [20, 160]], dtype=np.int32)
+    cv2.fillPoly(alpha, [pts], 255)
+
+    out = run_dewarp(
+        img,
+        alpha,
+        mode="auto_perspective",
+    )
+
+    assert isinstance(out, DewarpOutput)
+    assert out.geometry["mode"] == "auto_perspective"
+    assert "auto_detection" in out.geometry
+    assert out.geometry["auto_detection"]["method"] in ("approx_poly", "min_area_rect")
+    assert len(out.geometry["auto_detection"]["source_points"]) == 4
+
+    assert out.metadata["mode"] == "auto_perspective"
+    assert "auto_detection" in out.metadata
+    assert out.metadata["auto_detection"] == out.geometry["auto_detection"]
+
+    # Output alpha non-empty
+    assert np.count_nonzero(out.alpha > 0.1) > 0
+
+    # Metadata JSON-serialisable
+    json_str = json.dumps(out.metadata)
+    assert "auto_perspective" in json_str
+

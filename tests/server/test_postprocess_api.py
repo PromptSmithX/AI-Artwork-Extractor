@@ -317,6 +317,100 @@ def test_dewarp_tps_happy_path(client: TestClient):
         assert meta.output_size == [40, 40]
 
 
+def test_dewarp_auto_perspective_happy_path(client: TestClient):
+    """Verify auto_perspective mode without source_points returns 200 and expected metadata."""
+    img_bytes = _make_image_bytes(size=(64, 64))
+    alpha_bytes = _make_mask_bytes(size=(64, 64), fg_box=(16, 16, 48, 48))
+
+    resp = client.post(
+        "/api/v1/postprocess/dewarp",
+        headers=AUTH_HEADER,
+        data={
+            "mode": "auto_perspective",
+            "interpolation": "linear",
+        },
+        files={"image": ("img.png", img_bytes, "image/png"), "alpha": ("alpha.png", alpha_bytes, "image/png")},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/zip"
+    assert 'filename="postprocess_dewarp.zip"' in resp.headers.get("content-disposition", "")
+
+    with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:
+        file_list = zf.namelist()
+        assert "warped_rgb.png" in file_list
+        assert "warped_alpha.png" in file_list
+        assert "warped_cutout.png" in file_list
+        assert "geometry.json" in file_list
+        assert "metadata.json" in file_list
+
+        geom = json.loads(zf.read("geometry.json"))
+        assert geom["mode"] == "auto_perspective"
+        assert "auto_detection" in geom
+        assert len(geom["auto_detection"]["source_points"]) == 4
+
+        meta = DewarpMetadata.model_validate_json(zf.read("metadata.json"))
+        assert meta.operation == "dewarp"
+        assert meta.mode == "auto_perspective"
+        assert meta.auto_detection is not None
+        assert len(meta.auto_detection["source_points"]) == 4
+        assert meta.auto_detection["method"] in ("approx_poly", "min_area_rect")
+
+
+def test_dewarp_auto_perspective_empty_and_tiny_alpha(client: TestClient):
+    """Verify auto_perspective with empty or tiny alpha returns 422."""
+    img_bytes = _make_image_bytes(size=(64, 64))
+    empty_alpha = _make_mask_bytes(size=(64, 64), fg_box=(0, 0, 0, 0))
+    tiny_alpha = _make_mask_bytes(size=(64, 64), fg_box=(20, 20, 24, 24))  # 16 px < 64 px
+
+    # Empty alpha
+    resp_empty = client.post(
+        "/api/v1/postprocess/dewarp",
+        headers=AUTH_HEADER,
+        data={"mode": "auto_perspective"},
+        files={"image": ("img.png", img_bytes, "image/png"), "alpha": ("alpha.png", empty_alpha, "image/png")},
+    )
+    assert resp_empty.status_code == 422
+    assert resp_empty.json()["detail"] == "mask is empty"
+
+    # Tiny alpha
+    resp_tiny = client.post(
+        "/api/v1/postprocess/dewarp",
+        headers=AUTH_HEADER,
+        data={"mode": "auto_perspective"},
+        files={"image": ("img.png", img_bytes, "image/png"), "alpha": ("alpha.png", tiny_alpha, "image/png")},
+    )
+    assert resp_tiny.status_code == 422
+    assert "mask too small for automatic quad detection" in resp_tiny.json()["detail"]
+
+
+def test_dewarp_auto_perspective_auth_and_busy(app, client: TestClient):
+    """Verify auto_perspective requires auth (401) and returns 409 when lock is held."""
+    img_bytes = _make_image_bytes(size=(64, 64))
+    alpha_bytes = _make_mask_bytes(size=(64, 64))
+
+    # 401 without auth
+    resp_no_auth = client.post(
+        "/api/v1/postprocess/dewarp",
+        data={"mode": "auto_perspective"},
+        files={"image": ("img.png", img_bytes, "image/png"), "alpha": ("alpha.png", alpha_bytes, "image/png")},
+    )
+    assert resp_no_auth.status_code == 401
+
+    # 409 when lock is held
+    assert app.state.lock.acquire(blocking=False)
+    try:
+        resp_busy = client.post(
+            "/api/v1/postprocess/dewarp",
+            headers=AUTH_HEADER,
+            data={"mode": "auto_perspective"},
+            files={"image": ("img.png", img_bytes, "image/png"), "alpha": ("alpha.png", alpha_bytes, "image/png")},
+        )
+        assert resp_busy.status_code == 409
+        assert resp_busy.json()["detail"] == "busy"
+    finally:
+        app.state.lock.release()
+
+
 # 6. Validation errors (422)
 def test_validation_errors(client: TestClient):
     """Verify bad inputs return 422 with descriptive details."""
@@ -362,6 +456,17 @@ def test_validation_errors(client: TestClient):
     )
     assert resp.status_code == 422
     assert "Invalid mode" in resp.json()["detail"]
+    assert "auto_perspective" in resp.json()["detail"]
+
+    # Perspective without source_points -> 422
+    resp_no_src = client.post(
+        "/api/v1/postprocess/dewarp",
+        headers=AUTH_HEADER,
+        data={"mode": "perspective"},
+        files={"image": ("img.png", img_bytes, "image/png"), "alpha": ("alpha.png", mask_bytes, "image/png")},
+    )
+    assert resp_no_src.status_code == 422
+    assert resp_no_src.json()["detail"] == "source_points is required"
 
     # TPS without target_points
     resp = client.post(
