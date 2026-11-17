@@ -397,6 +397,7 @@ def build_dewarp_zip(
             elapsed_ms=float(meta_dict.get("elapsed_ms", 0.0)),
             interpolation=str(meta_dict.get("interpolation", "linear")),
             geometry=dict(dewarp_output.geometry),
+            auto_detection=meta_dict.get("auto_detection", None),
         )
         zf.writestr("metadata.json", metadata.model_dump_json(indent=2).encode("utf-8"))
 

@@ -12,6 +12,7 @@ from typing import Any, Sequence
 import numpy as np
 from PIL import Image
 
+from server_reference.postprocess.auto_quad import detect_artwork_quad
 from server_reference.postprocess.matting_engine import compose_rgba
 from server_reference.postprocess.mesh_warp import tps_warp
 from server_reference.postprocess.perspective_transform import perspective_warp
@@ -149,14 +150,15 @@ def run_dewarp(
     alpha_or_mask: np.ndarray,
     *,
     mode: str,
-    source_points: Sequence[Sequence[float]] | np.ndarray,
+    source_points: Sequence[Sequence[float]] | np.ndarray | None = None,
     target_points: Sequence[Sequence[float]] | np.ndarray | None = None,
     output_size: tuple[int, int] | list[int] | None = None,
     interpolation: str = "linear",
 ) -> DewarpOutput:
     """Run perspective or Thin Plate Spline mesh dewarp on image and alpha/mask.
 
-    Delegates to perspective_warp or tps_warp based on mode.
+    Delegates to perspective_warp or tps_warp based on mode, or automatically
+    detects artwork corners from mask in auto_perspective mode.
     """
     if not isinstance(image, Image.Image):
         raise TypeError(f"image must be a PIL Image, got {type(image)}")
@@ -164,7 +166,29 @@ def run_dewarp(
     mode_str = mode.lower().strip() if isinstance(mode, str) else ""
 
     t0 = time.perf_counter()
-    if mode_str == "perspective":
+    detection_result = None
+
+    if mode_str == "auto_perspective":
+        alpha_arr = np.asarray(alpha_or_mask)
+        if alpha_arr.dtype == bool:
+            bin_mask = alpha_arr
+        elif np.issubdtype(alpha_arr.dtype, np.floating):
+            bin_mask = alpha_arr > 0.5
+        else:
+            bin_mask = alpha_arr > 127
+
+        detection_result = detect_artwork_quad(bin_mask)
+        res = perspective_warp(
+            image,
+            alpha_or_mask,
+            source_points=detection_result.points,
+            output_size=output_size,
+            interpolation=interpolation,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    elif mode_str == "perspective":
+        if source_points is None:
+            raise ValueError("source_points is required for perspective mode")
         res = perspective_warp(
             image,
             alpha_or_mask,
@@ -174,6 +198,8 @@ def run_dewarp(
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
     elif mode_str == "tps":
+        if source_points is None:
+            raise ValueError("source_points is required for tps mode")
         if target_points is None:
             raise ValueError("target_points is required for tps mode")
         if output_size is None:
@@ -188,7 +214,17 @@ def run_dewarp(
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
     else:
-        raise ValueError(f"Unsupported mode '{mode}'; must be 'perspective' or 'tps'")
+        raise ValueError(f"Unsupported mode '{mode}'; must be 'perspective', 'tps', or 'auto_perspective'")
+
+    geometry = dict(res.metadata)
+    warnings: list[str] = []
+    auto_dict = None
+
+    if mode_str == "auto_perspective" and detection_result is not None:
+        auto_dict = detection_result.to_dict()
+        geometry["mode"] = "auto_perspective"
+        geometry["auto_detection"] = auto_dict
+        warnings.extend(detection_result.warnings)
 
     metadata: dict[str, Any] = {
         "operation": "dewarp",
@@ -197,13 +233,15 @@ def run_dewarp(
         "output_size": [res.rgb.width, res.rgb.height],
         "elapsed_ms": elapsed_ms,
         "interpolation": interpolation,
-        "warnings": [],
+        "warnings": warnings,
     }
+    if auto_dict is not None:
+        metadata["auto_detection"] = auto_dict
 
     return DewarpOutput(
         rgb=res.rgb,
         alpha=res.alpha,
         cutout=res.rgba,
-        geometry=res.metadata,
+        geometry=geometry,
         metadata=metadata,
     )

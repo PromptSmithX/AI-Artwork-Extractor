@@ -497,18 +497,18 @@ def create_app(
         image: UploadFile = File(...),
         alpha: UploadFile = File(...),
         mode: str = Form(...),
-        source_points: str = Form(...),
+        source_points: Optional[str] = Form(None),
         target_points: Optional[str] = Form(None),
         output_size: Optional[str] = Form(None),
         interpolation: Optional[str] = Form("linear"),
         _: None = Depends(verify_auth),
     ) -> Response:
-        """Run geometry dewarp (perspective or TPS mesh warp)."""
+        """Run geometry dewarp (perspective, TPS mesh warp, or auto perspective)."""
         mode_clean = (mode or "").strip().lower()
-        if mode_clean not in ("perspective", "tps"):
+        if mode_clean not in ("perspective", "tps", "auto_perspective"):
             raise HTTPException(
                 status_code=422,
-                detail=f"Invalid mode '{mode_clean}'. Allowed: ['perspective', 'tps']",
+                detail=f"Invalid mode '{mode_clean}'. Allowed: ['perspective', 'tps', 'auto_perspective']",
             )
 
         interp_clean = (interpolation or "linear").strip().lower()
@@ -518,14 +518,17 @@ def create_app(
                 detail=f"Invalid interpolation '{interp_clean}'. Allowed: ['linear', 'cubic']",
             )
 
-        if not source_points or not source_points.strip():
-            raise HTTPException(status_code=422, detail="source_points is required")
-        try:
-            parsed_src = json.loads(source_points)
-        except Exception:
-            raise HTTPException(status_code=422, detail="source_points must be a valid JSON array")
-        if not isinstance(parsed_src, list):
-            raise HTTPException(status_code=422, detail="source_points must be a JSON array")
+        if mode_clean in ("perspective", "tps"):
+            if not source_points or not source_points.strip():
+                raise HTTPException(status_code=422, detail="source_points is required")
+            try:
+                parsed_src = json.loads(source_points)
+            except Exception:
+                raise HTTPException(status_code=422, detail="source_points must be a valid JSON array")
+            if not isinstance(parsed_src, list):
+                raise HTTPException(status_code=422, detail="source_points must be a JSON array")
+        else:
+            parsed_src = None
 
         if mode_clean == "tps":
             if not target_points or not target_points.strip():

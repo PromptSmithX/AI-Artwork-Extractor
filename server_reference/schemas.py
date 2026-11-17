@@ -143,4 +143,5 @@ class DewarpMetadata(BaseModel):
     elapsed_ms: float = 0.0
     interpolation: str = "linear"
     geometry: dict = Field(default_factory=dict, description="Homography or TPS geometry details")
+    auto_detection: Optional[dict] = None
 
