@@ -1,6 +1,6 @@
 # Kế hoạch & Danh mục Kiểm thử — AI Artwork Extractor MVP
 
-Tài liệu này xác định danh mục kiểm thử chức năng (F01–F21), danh sách bộ dữ liệu mẫu (Dataset Smoke Test), tiêu chí nghiệm thu demo và quy trình kiểm thử thủ công (Phase A & Phase B) trên Colab T4 cho dự án **AI Artwork Extractor MVP** (bao gồm module Hậu xử lý Post-processing).
+Tài liệu này xác định danh mục kiểm thử chức năng (F01–F26), danh sách bộ dữ liệu mẫu (Dataset Smoke Test), tiêu chí nghiệm thu demo và quy trình kiểm thử thủ công (Phase A & Phase B) trên Colab T4 cho dự án **AI Artwork Extractor MVP** (bao gồm module Hậu xử lý Post-processing và Auto Flatten).
 
 Căn cứ thiết kế:
 - Kế hoạch tổng thể: [AI_Artwork_Extractor_MVP_Project_Plan.md](../AI_Artwork_Extractor_MVP_Project_Plan.md) (§12).
@@ -10,11 +10,11 @@ Căn cứ thiết kế:
 
 ---
 
-## 1. Functional Test Checklist (F01–F21)
+## 1. Functional Test Checklist (F01–F26)
 
-Bảng dưới đây ánh xạ chi tiết 21 ca kiểm thử chức năng cho giao diện **React Web UI** (`web_app/`, Vite + React 19 + TypeScript), Colab API backend FastAPI, và các module xử lý hậu kỳ (Edge Refinement & Geometry Dewarp). Các mục tự động hóa được kiểm thử qua:
-- Bộ test backend Python: `pytest` trong thư mục `tests/` (183 tests passed trên CPU với fake/mock engines, không cần GPU).
-- Bộ test frontend Web UI: `Vitest` trong `web_app/` (119 passed, 2 skipped).
+Bảng dưới đây ánh xạ chi tiết 26 ca kiểm thử chức năng cho giao diện **React Web UI** (`web_app/`, Vite + React 19 + TypeScript), Colab API backend FastAPI, và các module xử lý hậu kỳ (Edge Refinement & Geometry Dewarp bao gồm Auto Flatten). Các mục tự động hóa được kiểm thử qua:
+- Bộ test backend Python: `pytest` trong thư mục `tests/` (196 tests passed trên CPU với fake/mock engines, không cần GPU).
+- Bộ test frontend Web UI: `Vitest` trong `web_app/` (153 passed, 2 skipped trên 21 test files).
 
 | ID | Tên ca kiểm thử | Các bước thực hiện (Steps) | Kết quả mong đợi (Expected) | Trạng thái tự động hóa |
 |---|---|---|---|---|
@@ -39,6 +39,11 @@ Bảng dưới đây ánh xạ chi tiết 21 ca kiểm thử chức năng cho gi
 | **F19** | Pipeline hậu xử lý & Endpoints FastAPI Postprocess | 1. Gửi request `POST /api/v1/postprocess/matte` với image và mask.<br>2. Gửi request `POST /api/v1/postprocess/dewarp` với mode perspective/tps.<br>3. Kiểm tra khóa đơn nhiệm (409 Conflict khi gửi song song).<br>4. Kiểm tra khi `enable_matting = False` (HTTP 503) và khi CUDA OOM (HTTP 507). | Endpoints phản hồi HTTP 200 kèm file ZIP chứa PNGs và JSON metadata chuẩn schema Pydantic; bắt giữ lỗi OOM an toàn trả về 507 và không ảnh hưởng tới SAM 3; không log dữ liệu nhị phân hoặc token. | **Automated** (`tests/postprocess/test_pipeline.py` — 11 tests, `tests/server/test_postprocess_api.py` — 12 tests) |
 | **F20** | Web UI Post-process Panel & Multi-version Export | 1. Chọn candidate mask để mở panel Hậu xử lý.<br>2. Bật 'Refine edges', chỉnh slider kernel lẻ, bấm 'Preview refinement', duyệt qua các tab xem trước và thanh trượt so sánh CompareSlider.<br>3. Bật 'Flatten artwork', click 4 góc (Perspective) hoặc dùng lưới 3×3 (TPS), bấm 'Preview flatten'.<br>4. Bấm Apply hoặc Discard.<br>5. Chọn phiên bản xuất (`Original`, `Refined`, `Flattened`) trong ExportPanel. | Giao diện điều khiển mượt mà, phản ánh đúng trạng thái opt-in; khi Apply, phiên bản xuất mới xuất hiện trong SegmentedControl; Web UI tự động ghép full-canvas refined cutout losslessly; tải về đúng asset đã chọn mà không bao giờ ghi đè kết quả gốc. | **Automated** (`web_app/src/features/postprocess/PostprocessPanel.test.tsx`, `SvgFlattenOverlay.test.tsx`, `web_app/src/features/export/ExportPanel.test.tsx`, `web_app/src/state/store.test.ts`, `web_app/src/core/zip/parsePostprocess.test.ts`, `web_app/src/core/export/fullCutout.test.ts`) |
 | **F21** | Tích hợp Colab Runtime & Sinh Notebook tự động | 1. Chạy script sinh notebook `colab/build_notebook.py`.<br>2. Kiểm tra cell cấu hình 1b: `ENABLE_VITMATTE`, `VITMATTE_MAX_SIDE`, `VITMATTE_MIN_FREE_VRAM_GB`, `MAX_POSTPROCESS_SIDE`.<br>3. Kiểm tra hook `before_matting`: tự động giải phóng Qwen khi VRAM trống < 1.5GB.<br>4. Kiểm tra cell smoke test kiểm tra cả dewarp và matte qua Public Cloudflare Tunnel. | Notebook được sinh tự động đồng bộ 100% với mã nguồn tham chiếu; unit tests cho runtime Colab và notebook generator đều pass; smoke test Colab kiểm thử thành công qua tunnel. | **Automated** (`tests/colab/test_notebook_generation.py` — 22 tests, `tests/colab/test_server_main.py` — 19 tests) |
+| **F22** | Tự động dò 4 góc tứ giác & Nắn phẳng phối cảnh Auto (Auto Perspective Flattening) | 1. Bật toggle Flatten artwork (mặc định mode Auto) và chọn candidate mask $\ge 64$ px.<br>2. Hệ thống tự động gửi request `POST /api/v1/postprocess/dewarp` với `mode="auto_perspective"` không cần gửi `source_points`.<br>3. Kiểm tra giải thuật dò góc qua contour convex hull và `cv2.approxPolyDP` (sweep 30 epsilon ratios); nếu không đạt diện tích ratio $\le 1.20$, fallback về `cv2.minAreaRect`.<br>4. Kiểm tra tính toán `rectangularity` và gắn cảnh báo nếu là min_area_rect hoặc rectangularity < 0.80.<br>5. Kiểm tra các ca lỗi: mask rỗng trả về HTTP 422 (`"mask is empty"`), mask < 64 px trả về HTTP 422 (`"mask too small for automatic quad detection (need >= 64 px)"`). | Server trả về HTTP 200 kèm ZIP dewarp chứa warped RGB/alpha/cutout và `auto_detection` trong `geometry.json` / `metadata.json`; Web UI hiển thị badge `Tự dò: <method> · <rectangularity%>` (màu xanh lá) và cảnh báo màu vàng nếu rectangularity < 80%; tự động render preview khi chọn candidate. | **Automated** (`tests/postprocess/test_auto_quad.py` — 9 tests, `tests/postprocess/test_pipeline.py::test_run_dewarp_auto_perspective_happy_path`, `tests/server/test_postprocess_api.py::test_dewarp_auto_perspective_happy_path`, `test_dewarp_auto_perspective_empty_and_tiny_alpha`, `web_app/src/core/api/client.test.ts`, `web_app/src/state/store.test.ts`, `web_app/src/features/postprocess/PostprocessPanel.test.tsx`) |
+| **F23** | Tự động sắp xếp 4 góc theo chiều kim đồng hồ & Chống tứ giác lõm (Clockwise Ordering & Convexity Guard) | 1. Trong chế độ Perspective (hoặc Auto sau khi kéo điểm), click 4 điểm trên canvas theo thứ tự bất kỳ (ngược chiều kim đồng hồ, zic-zac, xáo trộn).<br>2. Kiểm tra hàm `orderQuadClockwise` (`order_quad_clockwise` ở backend) tính centroid, sắp xếp theo góc cực tăng dần và chọn góc quay làm cạnh trên nằm ngang nhất upright trong phạm vi $\pm 45^\circ$.<br>3. Kiểm tra khi kéo thả điểm góc trên canvas (drag end), 4 điểm tự động được sắp xếp lại theo chiều kim đồng hồ.<br>4. Đặt 4 điểm tạo thành hình lõm, tự cắt chéo (hình cánh bướm) hoặc thẳng hàng. | 4 điểm luôn được chuẩn hóa thành thứ tự canonical clockwise `[TL, TR, BR, BL]`; bất kỳ hoán vị nào của cùng 4 đỉnh đều cho cùng một kết quả duy nhất; khi tứ giác bị lõm hoặc tự cắt, `isConvexQuad` trả về false, giao diện hiển thị cảnh báo *"4 góc tạo thành hình lõm/suy biến — hãy kéo lại góc"* và vô hiệu hóa nút Preview; backend từ chối với HTTP 422 nếu gọi API. | **Automated** (`tests/postprocess/test_auto_quad.py::test_order_quad_clockwise`, `test_is_convex_quad`, `web_app/src/features/postprocess/quadOrder.test.ts` — 16 tests, `web_app/src/features/postprocess/SvgFlattenOverlay.test.tsx`, `web_app/src/features/postprocess/PostprocessPanel.test.tsx`) |
+| **F24** | Xoay góc 90° & Dò lại 4 góc (Rotate Quad Start & Re-detect Auto Quad) | 1. Có đủ 4 điểm trên canvas (ở mode Auto hoặc Perspective), bấm nút **Xoay 90°**.<br>2. Kiểm tra `rotate_quad_start(pts, 1)` dịch vòng tịnh tiến điểm bắt đầu TL sang đỉnh kế tiếp theo chiều kim đồng hồ, giữ nguyên tính lồi, và tự động gọi lại preview.<br>3. Xoay 4 lần liên tiếp để xác nhận quay trở về đúng góc ban đầu.<br>4. Kéo chỉnh sửa góc bằng tay trong mode Auto (`pointsEdited: true`), sau đó bấm nút **Dò lại** (`redetectAutoQuad`). | Nút Xoay 90° xoay lật góc đứng của ảnh thành công và kích hoạt preview ngay; nút Dò lại xóa trạng thái `pointsEdited` về `false`, xóa điểm kéo tay và gọi lại API `auto_perspective` để tự dò lại 4 góc nguyên bản từ mask candidate. | **Automated** (`tests/postprocess/test_auto_quad.py::test_rotate_quad_start`, `web_app/src/features/postprocess/quadOrder.test.ts`, `web_app/src/state/store.test.ts`, `web_app/src/features/postprocess/PostprocessPanel.test.tsx`) |
+| **F25** | Chuyển đổi Candidate & Cơ chế chống request cũ (Candidate Switching & Stale-Request Protection) | 1. Bật Flatten ở mode Auto.<br>2. Click chọn liên tiếp các candidate khác nhau trên Candidate Strip khi request trước chưa kịp phản hồi.<br>3. Kiểm tra controller `AbortController` tự động hủy bỏ in-flight request cũ mà không hiển thị toast lỗi sai.<br>4. Kiểm tra các blob URLs và preview của candidate cũ được dispose giải phóng bộ nhớ.<br>5. Kiểm tra biến đếm `flattenRequestId` và `selectedCandidateId` đảm bảo phản hồi mạng về muộn không đè lên candidate hiện tại. | Không xảy ra tình trạng nháy hình hay kết quả candidate cũ hiển thị đè lên candidate mới; Object URLs được giải phóng sạch sẽ; trải nghiệm chuyển đổi candidate mượt mà, tức thời. | **Automated** (`web_app/src/state/store.test.ts`, `web_app/src/core/api/client.test.ts`) |
+| **F26** | Bảo toàn tùy chọn Hậu xử lý xuyên suốt (Toggle & Mode Preference Persistence) | 1. Bật Flatten (hoặc Refine), chọn mode `Auto`, `Perspective` hoặc `Mesh (TPS)`, chỉnh các tham số kernel của Refine.<br>2. Chuyển đổi qua lại giữa các candidate masks trên thanh Candidate Strip.<br>3. Chạy một lượt phân đoạn SAM 3 mới (`runSegment`). | Các tùy chọn `flattenEnabled`, `flattenMode`, `refineEnabled`, `refineParams` được bảo toàn xuyên suốt qua `createDefaultPostprocess(id, preserved)`, không bị reset về giá trị mặc định ban đầu; trong khi dữ liệu riêng của từng candidate (preview, points, pointsEdited, autoDetection, exportVersion) được khởi tạo độc lập và an toàn. | **Automated** (`web_app/src/state/store.test.ts`) |
 
 ---
 
@@ -92,14 +97,17 @@ Chuẩn bị môi trường (đã bao gồm `opencv-python-headless` và `scipy`
 pip install -r requirements-dev.txt
 ```
 
-Chạy toàn bộ 183 bài test backend:
+Chạy toàn bộ 196 bài test backend:
 ```bash
 python -m pytest -v
 ```
-*(Kết quả: `183 passed` trên môi trường CPU).*
+*(Kết quả: `196 passed` trên môi trường CPU).*
 
 Chạy riêng các nhóm test hậu xử lý:
 ```bash
+# Kiểm thử tự động dò góc tứ giác và sắp xếp chiều kim đồng hồ (9 tests)
+python -m pytest tests/postprocess/test_auto_quad.py -v
+
 # Kiểm thử trimap generator (10 tests)
 python -m pytest tests/postprocess/test_trimap.py -v
 
@@ -112,10 +120,10 @@ python -m pytest tests/postprocess/test_perspective.py -v
 # Kiểm thử Thin Plate Spline mesh warp (12 tests)
 python -m pytest tests/postprocess/test_mesh_warp.py -v
 
-# Kiểm thử postprocess pipeline (11 tests)
+# Kiểm thử postprocess pipeline bao gồm auto_perspective (12 tests)
 python -m pytest tests/postprocess/test_pipeline.py -v
 
-# Kiểm thử FastAPI endpoints postprocess (12 tests)
+# Kiểm thử FastAPI endpoints postprocess bao gồm auto_perspective và 422 validation (15 tests)
 python -m pytest tests/server/test_postprocess_api.py -v
 
 # Kiểm thử sinh notebook Colab và server_main (41 tests: 22 notebook generation + 19 server_main)
@@ -130,11 +138,11 @@ cd web_app
 npm ci
 ```
 
-Chạy toàn bộ 121 bài test frontend:
+Chạy toàn bộ 155 bài test frontend:
 ```bash
 npm test
 ```
-*(Kết quả kỳ vọng: `119 passed, 2 skipped` trên 20 test files).*
+*(Kết quả kỳ vọng: `153 passed, 2 skipped` trên 21 test files).*
 
 Chạy kiểm tra kiểu dữ liệu TypeScript và linter:
 ```bash
@@ -173,10 +181,17 @@ Mỗi ảnh tạo ra bộ ba (triplet) kết quả:
 - [ ] **Sự ưa thích của Designer:** Kết quả matting có vượt trội và thẩm mỹ hơn mask nhị phân gốc không?
 - [ ] **Bộ nhớ VRAM & Thời gian:** Thời gian phản hồi và dung lượng VRAM thực tế đo được trên Colab T4 (kỳ vọng phù hợp tương tác designer, không gây OOM hay ngắt tunnel)?
 
-### Phase B — Geometry Dewarp Test Checklist (Perspective & TPS)
+### Phase B — Geometry Dewarp Test Checklist (Auto, Perspective & TPS)
 
-- [ ] **Patch phẳng chụp nghiêng (Perspective):**
-  - Click 4 góc theo thứ tự TL → TR → BR → BL.
+- [ ] **Tự động dò 4 góc & Nắn phẳng (Auto Flatten):**
+  - Bật Flatten (chế độ Auto mặc định) và chọn candidate mask tứ giác.
+  - Kiểm tra xem preview có tự động kích hoạt và hiển thị kết quả làm phẳng ngay lập tức không.
+  - Kiểm tra huy hiệu `Tự dò: approx_poly · <rectangularity%>` và các cảnh báo nếu hình dạng bất quy tắc / min_area_rect.
+  - Bấm nút **Xoay 90°**: Kiểm tra chiều xoay đứng của hình ảnh được lật theo chiều kim đồng hồ.
+  - Kéo góc thủ công trên canvas và bấm nút **Dò lại**: Xác nhận các góc được hoàn tác về tọa độ dò tự động ban đầu.
+- [ ] **Patch phẳng chụp nghiêng & Tự động sắp xếp góc (Manual Perspective):**
+  - Click 4 góc theo thứ tự bất kỳ trên canvas; xác nhận hệ thống tự động chuẩn hóa thứ tự kim đồng hồ TL → TR → BR → BL.
+  - Thử tạo tứ giác lõm hoặc cắt chéo cánh bướm: xác nhận giao diện chặn nút Preview và hiển thị thông báo cảnh báo màu vàng.
   - Kiểm tra kết quả nắn thẳng: tỷ lệ cạnh có cân đối, các góc vuông có được phục hồi chính xác không.
 - [ ] **Chữ thêu cong trên mũ (TPS Mesh Warp):**
   - Thử nghiệm đặt các điểm kiểm soát dọc theo đường cong của chữ hoặc dùng nút `Lưới (3x3 Grid)`.
