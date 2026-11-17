@@ -120,21 +120,34 @@ Executes edge refinement using ViTMatte-S on a selected artwork region.
 ---
 
 ### `POST /api/v1/postprocess/dewarp` (multipart/form-data)
-Executes planar perspective correction (homography) or Thin Plate Spline (TPS) mesh dewarping.
+Executes planar perspective correction (homography, manual or automatic) or Thin Plate Spline (TPS) mesh dewarping.
 
 | field | type | required | default | bounds / validation | notes |
 |---|---|---|---|---|---|
 | `image` | file | yes | — | JPG/JPEG/PNG/WebP, max 20MB, max side ≤ 4096px | Source RGB crop or full product image |
 | `alpha` | file | yes | — | PNG, same (width, height) as `image` | Alpha matte or binary mask (8-bit grayscale) |
-| `mode` | str | yes | — | `"perspective"` / `"tps"` | Transformation mode |
-| `source_points` | str (JSON) | yes | — | JSON array `[[x, y], ...]` | N×2 source pixel coordinates in image frame (see conventions below) |
-| `target_points` | str (JSON) | mode-dependent | null | JSON array `[[x, y], ...]` | N×2 destination coordinates in output frame. Required for `tps`; optional for `perspective` |
-| `output_size` | str (JSON) | mode-dependent | null | JSON array `[w, h]` | Output dimensions `[width, height]`. Required for `tps`; optional for `perspective` (auto-derived if null). Max dimension 8192px |
+| `mode` | str | yes | — | `"auto_perspective"` / `"perspective"` / `"tps"` | Transformation mode |
+| `source_points` | str (JSON) | mode-dependent | null | JSON array `[[x, y], ...]` | N×2 source pixel coordinates in image frame. Required for `perspective` (exactly 4 points) and `tps` (≥ 3 points); optional and ignored for `auto_perspective` |
+| `target_points` | str (JSON) | mode-dependent | null | JSON array `[[x, y], ...]` | N×2 destination coordinates in output frame. Required for `tps`; optional for `perspective` and `auto_perspective` |
+| `output_size` | str (JSON) | mode-dependent | null | JSON array `[w, h]` | Output dimensions `[width, height]`. Required for `tps`; optional for `perspective` and `auto_perspective` (auto-derived if null). Max dimension 8192px |
 | `interpolation` | str | no | `"linear"` | `"linear"` / `"cubic"` | Interpolation method for RGB image warping |
 
 **Coordinate Conventions & Point Rules:**
 - **Pixel Coordinates:** All source points are in pixel coordinates of the uploaded image frame: `(0, 0)` is top-left, `x` ranges `[0, width]`, `y` ranges `[0, height]` with 1px boundary tolerance.
-- **Perspective Mode:**
+- **Auto Perspective Mode (`mode="auto_perspective"`):**
+  - Automatically detects the 4 artwork corners directly from the binary `alpha` mask using `detect_artwork_quad`. Form fields `source_points` and `target_points` are optional and ignored if passed.
+  - **Detection Algorithm:**
+    1. Validates that foreground mask is non-empty (`fg_count > 0`, otherwise raises **422** `"mask is empty"`) and meets minimum threshold (`fg_count >= 64 px`, otherwise raises **422** `"mask too small for automatic quad detection (need >= 64 px)"`).
+    2. Computes the convex hull of external contours (`cv2.findContours` + `cv2.convexHull`).
+    3. Sweeps Douglas-Peucker polygon approximation (`cv2.approxPolyDP`) across 30 logarithmically-spaced epsilon ratios $\epsilon / \text{perimeter} \in [0.005, 0.15]$. If a strictly convex 4-point polygon with area ratio $\text{mask\_area} / \text{approx\_area} \le 1.20$ is found, selects method `"approx_poly"`.
+    4. Otherwise falls back to minimum-area bounding box (`cv2.minAreaRect`), selecting method `"min_area_rect"`.
+    5. Coordinates are clamped to image boundaries `[0, width]` and `[0, height]`, canonically ordered clockwise via `order_quad_clockwise`, and verified against `_validate_source_points`.
+    6. Computes `rectangularity` as $\operatorname{clip}(\text{mask\_area} / \text{quad\_area}, 0.0, 1.5)$ rounded to 4 decimals.
+    7. Appends warning `"shape is not a clear quadrilateral; result is mostly a rotation/deskew - adjust the corners or use Mesh (TPS)"` if method is `"min_area_rect"` or `rectangularity < 0.80`.
+  - Output transformation is executed using `perspective_warp` with the detected source points.
+- **Clockwise Ordering Algorithm (`order_quad_clockwise`):**
+  Given 4 finite 2D vertices, the canonical clockwise ordering algorithm first computes the centroid $(c_x, c_y) = (\frac{1}{4}\sum x_i, \frac{1}{4}\sum y_i)$. Points are sorted by polar angle $\operatorname{atan2}(y_i - c_y, x_i - c_x)$ ascending (which advances clockwise in standard image pixel coordinates where the $y$-axis points downward). To ensure an upright orientation within $\pm 45^\circ$, all 4 cyclic permutations are evaluated to select the rotation whose first edge $P_0 \to P_1$ is most horizontal and rightward (minimizing $|\operatorname{atan2}(P_{1,y} - P_{0,y}, P_{1,x} - P_{0,x})|$), breaking ties with the smallest coordinate sum $x_0 + y_0$. The resulting sequence $[P_0, P_1, P_2, P_3]$ is strictly canonical $[TL, TR, BR, BL]$.
+- **Perspective Mode (`mode="perspective"`):**
   - `source_points` must contain **exactly 4 points** ordered **clockwise**:
     `[0]: Top-Left (TL)` → `[1]: Top-Right (TR)` → `[2]: Bottom-Right (BR)` → `[3]: Bottom-Left (BL)`.
   - Must form a strictly convex quadrilateral with non-collinear vertices and positive clockwise signed area. Non-convex, counter-clockwise, or collinear quadrilaterals raise **422**.
@@ -142,7 +155,7 @@ Executes planar perspective correction (homography) or Thin Plate Spline (TPS) m
     `w = round(max(dist(TL, TR), dist(BL, BR)))`, `h = round(max(dist(TL, BL), dist(TR, BR)))`.
   - `target_points` defaults to the axis-aligned output rectangle:
     `[[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]]`.
-- **TPS Mode:**
+- **TPS Mode (`mode="tps"`):**
   - `source_points` and `target_points` must each contain `N` points where `3 <= N <= 256` with equal length.
   - Points must not be collinear and must not contain duplicates (within 0.5px distance).
   - Target points are in the output frame: `x in [0, out_w]`, `y in [0, out_h]`.
@@ -166,7 +179,7 @@ Executes planar perspective correction (homography) or Thin Plate Spline (TPS) m
 | **409** | Conflict | All inference endpoints | Another inference/postprocess request holds the GPU/server lock (`{"detail": "busy"}`) |
 | **413** | Payload Too Large | All upload endpoints | Uploaded file size exceeds `MAX_UPLOAD_MB` (default 20MB) |
 | **415** | Unsupported Media Type | All upload endpoints | Uploaded file is corrupt or not in allowed formats (JPG, PNG, WebP) |
-| **422** | Unprocessable Entity | All endpoints | Validation failure: dimension mismatch, empty mask, degenerate points, collinear points, non-convex quad, counter-clockwise quad, max side > 4096px, bad JSON syntax |
+| **422** | Unprocessable Entity | All endpoints | Validation failure: dimension mismatch, empty mask (`"mask is empty"`), mask < 64 px in auto_perspective (`"mask too small for automatic quad detection (need >= 64 px)"`), degenerate points, collinear points, non-convex quad, counter-clockwise quad, max side > 4096px, bad JSON syntax |
 | **502** | Bad Gateway | `/api/v1/assistant/prompt` | Qwen assistant generated unparseable output after retry |
 | **503** | Service Unavailable | `/segment`, `/assistant/prompt`, `/postprocess/matte` | Model not loaded, prompt assistant disabled, or ViTMatte disabled on server (`ENABLE_VITMATTE = False`) |
 | **507** | Insufficient Storage | `/api/v1/postprocess/matte` | GPU Out of Memory (CUDA OOM) during edge refinement. Handled gracefully; original SAM cutout is unchanged |
@@ -251,14 +264,40 @@ postprocess_dewarp.zip
 ```
 
 `geometry.json` fields:
+- For auto perspective:
+  ```json
+  {
+    "mode": "auto_perspective",
+    "homography": [[...], [...], [...]],
+    "source_points": [[x0, y0], [x1, y1], [x2, y2], [x3, y3]],
+    "target_points": [[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]],
+    "output_size": [w, h],
+    "interpolation": "linear",
+    "input_size": [orig_w, orig_h],
+    "auto_detection": {
+      "method": "approx_poly",
+      "rectangularity": 0.9421,
+      "warnings": [],
+      "source_points": [[x0, y0], [x1, y1], [x2, y2], [x3, y3]]
+    }
+  }
+  ```
 - For perspective: `{"mode": "perspective", "homography": [[...], [...], [...]], "source_points": [...], "target_points": [...], "output_size": [w, h], "interpolation": "linear", "input_size": [w, h]}`
 - For TPS: `{"mode": "tps", "source_points": [...], "target_points": [...], "output_size": [w, h], "interpolation": "linear", "smoothing": 0.0, "input_size": [w, h], "kernel": "thin_plate_spline"}`
+
+#### `auto_detection` Object Schema
+| field | type | values / notes |
+|---|---|---|
+| `method` | str | `"approx_poly"` (contour Douglas-Peucker $\le 1.20$ area ratio) or `"min_area_rect"` (fallback bounding box) |
+| `rectangularity` | float | Ratio of foreground mask area to detected quadrilateral area, clamped $[0.0, 1.5]$, rounded to 4 decimals |
+| `warnings` | list[str] | Empty list, or `["shape is not a clear quadrilateral; result is mostly a rotation/deskew - adjust the corners or use Mesh (TPS)"]` if method is `"min_area_rect"` or `rectangularity < 0.80` |
+| `source_points` | list[list[float]] | Exactly 4 coordinate pairs `[TL, TR, BR, BL]` in clockwise order |
 
 `metadata.json` fields (`DewarpMetadata`):
 ```json
 {
   "operation": "dewarp",
-  "mode": "perspective",
+  "mode": "auto_perspective",
   "image_size": [1200, 900],
   "crop_box_xyxy_px": null,
   "output_size": [400, 320],
@@ -271,7 +310,27 @@ postprocess_dewarp.zip
   "warnings": [],
   "elapsed_ms": 38.2,
   "interpolation": "linear",
-  "geometry": { ... }
+  "geometry": {
+    "mode": "auto_perspective",
+    "homography": [[...], [...], [...]],
+    "source_points": [[100.0, 50.0], [500.0, 60.0], [480.0, 420.0], [90.0, 410.0]],
+    "target_points": [[0, 0], [399, 0], [399, 319], [0, 319]],
+    "output_size": [400, 320],
+    "interpolation": "linear",
+    "input_size": [1200, 900],
+    "auto_detection": {
+      "method": "approx_poly",
+      "rectangularity": 0.9421,
+      "warnings": [],
+      "source_points": [[100.0, 50.0], [500.0, 60.0], [480.0, 420.0], [90.0, 410.0]]
+    }
+  },
+  "auto_detection": {
+    "method": "approx_poly",
+    "rectangularity": 0.9421,
+    "warnings": [],
+    "source_points": [[100.0, 50.0], [500.0, 60.0], [480.0, 420.0], [90.0, 410.0]]
+  }
 }
 ```
 
@@ -381,12 +440,32 @@ def tps_warp(image: PIL.Image.Image, alpha_or_mask: np.ndarray, source_points: A
              output_size: tuple[int, int] | Sequence[int], *,
              interpolation: str = "linear", mask_is_binary: bool | None = None, smoothing: float = 0.0) -> TpsWarpResult: ...
 
+# postprocess/auto_quad.py
+MIN_QUAD_MASK_PX: int = 64
+RECTANGULARITY_WARNING: str = (
+    "shape is not a clear quadrilateral; result is mostly a rotation/deskew - adjust the corners or use Mesh (TPS)"
+)
+
+@dataclass
+class QuadDetection:
+    points: list[list[float]]  # [TL, TR, BR, BL]
+    method: str  # "approx_poly" or "min_area_rect"
+    rectangularity: float
+    warnings: list[str]
+
+    def to_dict(self) -> dict[str, Any]: ...
+
+def detect_artwork_quad(mask: np.ndarray) -> QuadDetection: ...
+def order_quad_clockwise(points: Sequence[Sequence[float]] | np.ndarray) -> list[list[float]]: ...
+def rotate_quad_start(points: Sequence[Sequence[float]] | np.ndarray, k: int = 1) -> list[list[float]]: ...
+def is_convex_quad(points: Sequence[Sequence[float]] | np.ndarray) -> bool: ...
+
 # postprocess/postprocess_pipeline.py
 def run_matte(image: PIL.Image.Image, mask: np.ndarray, engine: Any, *,
               erode_kernel_px: int = 3, dilate_kernel_px: int = 5,
               erode_iterations: int = 1, dilate_iterations: int = 1, crop_padding_px: int = 32) -> MatteOutput: ...
 def run_dewarp(image: PIL.Image.Image, alpha_or_mask: np.ndarray, *,
-               mode: str, source_points: Sequence[Sequence[float]] | np.ndarray,
+               mode: str, source_points: Sequence[Sequence[float]] | np.ndarray | None = None,
                target_points: Sequence[Sequence[float]] | np.ndarray | None = None,
                output_size: tuple[int, int] | list[int] | None = None, interpolation: str = "linear") -> DewarpOutput: ...
 
@@ -413,9 +492,21 @@ def create_app(sam_engine, assistant, api_token: str, max_upload_mb: int = 20,
 
 - **API Token & Settings:** Stored securely in `localStorage`; token sent strictly in `Authorization: Bearer <token>` header.
 - **Post-process Panel:** Shown when a candidate is selected. Both Refine and Flatten options are opt-in and default OFF.
-- **Interactive Flattening:**
-  - Perspective: Designer clicks 4 corners on canvas in clockwise sequence (TL → TR → BR → BL) with visual numbers (1..4) and connecting polygon.
-  - Mesh / TPS: Designer places control points or clicks `Lưới (3x3 Grid)` to generate a 9-point regular mesh. Supports point drag, undo, and reset.
+- **Interactive Flattening (Flatten Modes: `Auto` (default), `Perspective`, `Mesh (TPS)`):**
+  - **Auto Flatten Mode:**
+    - Selecting a candidate while Flatten is enabled in Auto mode triggers automatic corner detection and preview (`mode=auto_perspective`).
+    - Badge display: `Tự dò: <method> · <rectangularity%>` (e.g. `Tự dò: approx_poly · 94%`).
+    - Warning banner rendered if shape is non-quadrilateral (`method == "min_area_rect"` or `rectangularity < 0.80`).
+    - Controls: **"Xoay 90°"** (rotates quad starting corner TL cyclically to orient upright), **"Dò lại"** (resets manual point edits and re-detects corners from candidate mask).
+    - Dragging corner handles on canvas switches to manual edit state (`pointsEdited = true`).
+  - **Perspective Mode & Robust Corner Ordering:**
+    - Designer can click 4 corners on canvas in **any arbitrary order**; upon placing the 4th corner, `orderQuadClockwise` automatically sorts vertices into canonical clockwise `[TL, TR, BR, BL]` order upright within $\pm 45^\circ$.
+    - Dragging corner handles on canvas re-orders vertices canonically on release.
+    - Concave or self-intersecting quads are detected via `isConvexQuad`, blocking the Preview button and showing warning banner: *"4 góc tạo thành hình lõm/suy biến — hãy kéo lại góc"*.
+  - **Mesh / TPS Mode:** Designer places control points or clicks `Lưới (3x3 Grid)` to generate a 9-point regular mesh. Supports point drag, undo, and reset.
+- **Preference Persistence & Stale-Request Protection:**
+  - Toggles and parameters (`refineEnabled`, `flattenEnabled`, `flattenMode`, `refineParams`) are preserved across candidate switches and new segmentation runs.
+  - In-flight requests are automatically aborted via `AbortController` when switching candidates; stale responses are dropped via request ID verification.
 - **Refinement Controls & Preview Tabs:**
   - Kernel sliders (odd numbers 1..51) and iteration number inputs.
   - Preview tabs: Original Mask, Trimap (if available), Refined Alpha, and Compare Slider (split before/after view).

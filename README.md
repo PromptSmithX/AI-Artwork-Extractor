@@ -315,14 +315,14 @@ Server giả lập sẽ hoạt động tại địa chỉ: `http://127.0.0.1:876
   ```bash
   python -m pytest -v
   ```
-  *(Chạy toàn bộ **183 bài test** bao gồm API contract, export logic, Qwen parser, notebook generation, fake engines, và trọn bộ test hậu xử lý trimap/matting/perspective/mesh_warp).*
+  *(Chạy toàn bộ **196 bài test passed** bao gồm API contract, export logic, Qwen parser, notebook generation, fake engines, trọn bộ test hậu xử lý trimap/matting/perspective/mesh_warp, và kiểm thử tự dò tứ giác auto_quad).*
 
 - **Kiểm thử Frontend Web UI (Vitest):**
   ```bash
   cd web_app
   npm test
   ```
-  *(Chạy toàn bộ **119 bài test passed** + 2 skipped trên 20 test files, bao gồm PostprocessPanel, SvgFlattenOverlay, ExportPanel, zustand store và zip parsing).*
+  *(Chạy toàn bộ **153 bài test passed** + 2 skipped trên 21 test files, bao gồm PostprocessPanel, SvgFlattenOverlay, ExportPanel, quadOrder, zustand store và zip parsing).*
 
 - **Kiểm tra TypeScript & Linting:**
   ```bash
@@ -363,17 +363,38 @@ Sau khi chọn một candidate mask ưng ý, panel **HẬU XỬ LÝ (POST-PROCES
 
 1. **Bước 1: Chọn Candidate:** Click chọn candidate mask cần xử lý trên Candidate Strip (ví dụ candidate `#0`).
 2. **Bước 2: Làm phẳng hình học (Flatten Artwork — Tùy chọn):**
-   - Đánh dấu chọn **Flatten artwork**.
-   - **Chế độ Perspective (4 góc):**
-     - Click 4 góc trên canvas theo chiều kim đồng hồ: `TL (Trên-Trái) → TR (Trên-Phải) → BR (Dưới-Phải) → BL (Dưới-Trái)`.
-     - Nhập kích thước mong muốn `Output Width / Height` (hoặc để trống để hệ thống tự tính toán tỷ lệ tối ưu).
-     - Bấm **Preview flatten**. Xem trước kết quả qua 3 tab: `Cutout`, `RGB`, và `Alpha`.
-     - Bấm **Apply** để áp dụng hoặc **Cancel** để hủy.
-   - **Chế độ Mesh / TPS (Làm phẳng bằng lưới điểm điều khiển):**
-     - Đặt các điểm điều khiển nguồn trên vùng cong của ảnh, hoặc bấm nút **Lưới (3×3 Grid)** để sinh nhanh 9 điểm kiểm soát.
-     - Kéo thả các điểm đích (target points) để định hình khung artwork phẳng.
-     - Nhập `Output Width` và `Output Height`.
-     - Bấm **Preview flatten** -> Xem trước -> Bấm **Apply** (hỗ trợ nút **Undo** và **Reset** điểm).
+   - Đánh dấu chọn **Flatten artwork**. Mặc định hệ thống đặt chế độ làm phẳng là **Auto**.
+   - **Quy trình làm việc chuẩn:**
+     $$\text{Bật Flatten} \longrightarrow \text{Bấm chọn Candidate} \longrightarrow \text{Xem Preview tự động} \longrightarrow (\text{Xoay 90° / Kéo góc / Dò lại}) \longrightarrow \text{Apply} \longrightarrow \text{Export Flattened}$$
+   - **Chế độ Auto (Tự dò 4 góc — Mặc định / Default):**
+     - Khi Flatten được bật ở chế độ Auto, ngay khi designer click chọn bất kỳ candidate nào, hệ thống sẽ tự động gửi yêu cầu dò 4 góc từ mask (`mode=auto_perspective`) và hiển thị kết quả xem trước ngay lập tức mà không cần đặt điểm thủ công.
+     - Phía trên panel hiển thị huy hiệu trạng thái: `Tự dò: <method> · <rectangularity%>` (ví dụ: `Tự dò: approx_poly · 94%`).
+     - **Khi nào Auto hoạt động tốt:** Tối ưu nhất cho các mẫu thêu, huy hiệu, patch vải hoặc nhãn mác có dạng tứ giác gần phẳng (near-planar quadrilateral) bị chụp nghiêng hoặc phối cảnh xiên. Thuật toán xấp xỉ đa giác (`approx_poly`) sẽ bắt đúng 4 đỉnh và nắn thẳng vuông vức.
+     - **Khi nào Auto không phù hợp & giải pháp:**
+       - *Đối tượng hình tròn, oval hoặc hình dạng bất quy tắc:* Thuật toán tự động chuyển sang bounding box xoay (`min_area_rect`), chủ yếu thực hiện xoay thẳng (rotation/deskew) và hiển thị dòng cảnh báo màu vàng: *"shape is not a clear quadrilateral; result is mostly a rotation/deskew - adjust the corners or use Mesh (TPS)"*. Lúc này designer có thể kéo chỉnh lại 4 góc thủ công hoặc chuyển sang chế độ Mesh (TPS).
+       - *Bề mặt uốn cong 3D (vòm mũ lưỡi trai, nếp nhăn áo, balo căng phồng):* Biến đổi phối cảnh 2D phẳng không thể xử lý độ cong không gian; khuyến nghị chuyển sang chế độ **Mesh (TPS)**.
+     - **Các thao tác tinh chỉnh nhanh trong chế độ Auto:**
+       - Nút **Xoay 90°**: Xoay đổi góc xuất phát TL theo chiều kim đồng hồ để lật đúng chiều đứng của artwork và tự động cập nhật preview.
+       - **Kéo góc trực tiếp trên Canvas**: Designer có thể click và rê kéo bất kỳ góc nào trong 4 điểm để vi chỉnh theo ý muốn. Khi kéo, hệ thống tự chuyển sang chế độ hiệu chỉnh thủ công (`Đã chỉnh: 4 / 4 góc`).
+       - Nút **Dò lại**: Hủy các điểm kéo tay và yêu cầu server tự dò lại 4 góc nguyên bản từ mặt nạ candidate.
+       - Bấm **Apply** để áp dụng hoặc **Cancel** để hủy bỏ.
+   - **Chế độ Perspective (4 góc thủ công — Manual Perspective):**
+     - Dành cho các trường hợp designer muốn tự tay chỉ định 4 góc chính xác của hình in/patch trên canvas.
+     - **Click tự do theo thứ tự tùy ý:** Designer có thể click 4 góc theo **bất kỳ thứ tự nào** (không bắt buộc phải nhớ đúng chiều). Khi click đủ 4 điểm, thuật toán `orderQuadClockwise` sẽ **tự động sắp xếp lại theo chiều kim đồng hồ** (`TL → TR → BR → BL`) và dựng góc thẳng đứng trong phạm vi $\pm 45^\circ$.
+     - Khi kéo rê các góc trên canvas, hệ thống cũng tự động chuẩn hóa lại thứ tự góc khi nhả chuột.
+     - **Bảo vệ chống hình lõm / suy biến:** Nếu 4 góc tạo thành tứ giác lõm, chéo cánh bướm (bowtie) hoặc thẳng hàng, hệ thống sẽ phát hiện ngay trên client (`isConvexQuad`), vô hiệu hóa nút Preview và hiển thị cảnh báo: *"4 góc tạo thành hình lõm/suy biến — hãy kéo lại góc"*.
+     - Hỗ trợ nút **Xoay 90°**, **Undo** (hoàn tác điểm vừa chấm) và **Reset** (xóa hết điểm).
+     - Nhập kích thước mong muốn `Output Width / Height` (hoặc để trống để hệ thống tự suy ra kích thước tối ưu).
+     - Bấm **Preview flatten** -> Xem trước (`Cutout`, `RGB`, `Alpha`) -> Bấm **Apply**.
+   - **Chế độ Mesh / TPS (Làm phẳng bằng lưới điểm điều khiển Thin Plate Spline):**
+     - Giải pháp chuyên biệt cho các bề mặt uốn cong (dòng chữ cong trên mũ lưỡi trai, nhãn mác trên quai balo, hình in uốn lượn theo form áo).
+     - Bấm nút **Lưới (3×3 Grid)** để sinh nhanh 9 điểm kiểm soát phủ đều bounding box của candidate, hoặc tự click bổ sung các điểm điều khiển nguồn $N \ge 4$.
+     - Kéo thả các điểm đích (target points) trên canvas để kéo thẳng và định hình khung artwork phẳng.
+     - Nhập `Output Width` và `Output Height` (bắt buộc trong chế độ TPS).
+     - Bấm **Preview flatten** -> Xem trước -> Bấm **Apply**.
+   - **Bảo toàn tùy chọn & Chống request cũ (Persistence & Stale Protection):**
+     - Trạng thái bật/tắt Flatten, chế độ (`Auto`/`Perspective`/`TPS`), cũng như trạng thái Refine được **tự động ghi nhớ và bảo toàn** khi designer chuyển đổi qua lại giữa các candidate masks khác nhau hoặc khi chạy phân đoạn SAM 3 mới.
+     - Khi chuyển đổi nhanh giữa các candidate, request xử lý của candidate cũ đang bay sẽ tự động bị hủy (`AbortController`) và các preview cũ được dọn dẹp sạch sẽ, loại bỏ hiện tượng giật lag hay kết quả của candidate này đè lên candidate khác.
 3. **Bước 3: Tinh chỉnh viền sợi chỉ (Refine edges với ViTMatte-S — Tùy chọn):**
    - Đánh dấu chọn **Refine edges**.
    - Nếu tính năng bị tắt trên server (`ENABLE_VITMATTE = False`), giao diện sẽ làm mờ checkbox kèm dòng thông báo: *"Edge refinement (ViTMatte) is disabled on this server."*
@@ -524,7 +545,7 @@ Tuân thủ nghiêm ngặt theo các nguyên tắc an ninh của dự án (Kế 
 | **Lỗi 401 Unauthorized** | - Bearer Token chưa được nhập hoặc nhập sai trong Web UI.<br>- Token không khớp chính xác với Token được sinh trên Colab. | Kiểm tra lại thông báo ở cell Mục 13 của Colab, copy lại chính xác toàn bộ chuỗi token (không thừa dấu cách), dán vào ô **API Bearer Token** trong hộp thoại 'Cài đặt kết nối API' rồi bấm **Lưu & Kiểm tra kết nối**. |
 | **Lỗi 409 Conflict ("busy")** | - GPU hoặc server đang bận xử lý một request phân đoạn, trợ lý hoặc postprocess khác.<br>- Hệ thống áp dụng khóa đơn nhiệm (`single-request lock`) để tránh cạn kiệt bộ nhớ VRAM. | Hệ thống không xếp hàng tự động. Đợi request trước hoàn tất rồi bấm thực hiện lại. |
 | **Lỗi 413 Payload Too Large** | Kích thước file ảnh tải lên vượt quá giới hạn cấu hình của server (mặc định 20MB). | Dùng công cụ nén nhẹ ảnh hoặc giảm độ phân giải xuống dưới mức 20MB trước khi tải lên. |
-| **Lỗi 422 Unprocessable Entity trên Dewarp**<br>(*Invalid control points*) | - 4 điểm Perspective không được đặt theo chiều kim đồng hồ (TL → TR → BR → BL).<br>- Điểm bị đặt lệch ra ngoài biên ảnh quá 1px, thẳng hàng, hoặc tạo thành tứ giác lõm/chéo nhau.<br>- Điểm TPS bị trùng lặp (<0.5px) hoặc ít hơn 3 điểm. | 1. Bấm nút **Reset** trên panel Flatten.<br>2. Đặt lại 4 góc theo đúng thứ tự kim đồng hồ: góc trên-trái → góc trên-phải → góc dưới-phải → góc dưới-trái.<br>3. Đảm bảo 4 góc tạo thành một hình tứ giác lồi hoàn chỉnh. |
+| **Lỗi 422 Unprocessable Entity trên Dewarp**<br>(*Invalid control points / Mask errors*) | - Trong chế độ Auto: mặt nạ rỗng (`mask is empty`) hoặc kích thước diện tích mặt nạ < 64px (`mask too small for automatic quad detection`).<br>- Trong chế độ Perspective thủ công: 4 điểm bị đặt thẳng hàng, lệch ra ngoài biên ảnh quá 1px, hoặc tạo thành tứ giác lõm / chéo nhau (giao diện đã chủ động chặn nút Preview và báo vàng *"4 góc tạo thành hình lõm/suy biến"*).<br>- Điểm TPS bị trùng lặp (<0.5px) hoặc ít hơn 3 điểm. | 1. Trong chế độ Auto: chọn candidate có diện tích artwork rõ ràng ($\ge 64\text{ px}$); nếu hình dáng quá bất quy tắc, chuyển sang chế độ thủ công hoặc Mesh (TPS).<br>2. Trong chế độ Perspective: click 4 góc (hệ thống tự động sắp xếp lại theo chiều kim đồng hồ); nếu bị cảnh báo hình lõm/suy biến, kéo lại các đỉnh để tạo thành tứ giác lồi rõ ràng.<br>3. Bấm **Reset** hoặc **Dò lại** để khôi phục trạng thái ban đầu. |
 | **Lỗi 503 trên /postprocess/matte**<br>(*Edge refinement is disabled*) | Cờ `ENABLE_VITMATTE` trong cell cấu hình 1b của Colab đang đặt là `False`. | Mở notebook Colab, sửa thành `ENABLE_VITMATTE = True` trong cell 1b, chạy lại cell tải model ViTMatte (Mục 10) và cell khởi động server Uvicorn (Mục 11). |
 | **Lỗi 503 trên /api/v1/segment**<br>(*SAM 3 Not Loaded*) | Mô hình SAM 3 chưa được nạp vào bộ nhớ GPU trên Colab. | Mở lại notebook trên Colab, chạy lại cell nạp SAM 3 (`Sam3Engine.load()`), hoặc chọn **Runtime** > **Restart session and run all**. |
 | **Lỗi 503 trên /api/v1/assistant/prompt**<br>(*Prompt Assistant Unavailable*) | Trợ lý Qwen bị tắt (`ENABLE_QWEN=False`) hoặc tự động ngắt để bảo vệ VRAM cho SAM 3 / ViTMatte. | Hệ thống tự động giải phóng Qwen để bảo vệ SAM 3. Chuyển sang **Luồng A (Manual Mode)** để tự nhập prompt tiếng Anh tiếp tục công việc. |
