@@ -14,16 +14,20 @@ import logging
 import secrets
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+import numpy as np
 from PIL import Image, ImageOps
 
 from server_reference.errors import PromptAssistantOutputError, PromptAssistantUnavailable
-from server_reference.image_export import build_result_zip
+from server_reference.image_export import build_dewarp_zip, build_matte_zip, build_result_zip
+from server_reference.postprocess.matting_engine import MattingNotLoadedError, MattingOOMError
+from server_reference.postprocess.postprocess_pipeline import run_dewarp, run_matte
+from server_reference.postprocess.trimap_generator import EmptyMaskError
 from server_reference.sam3_engine import gpu_name
 from server_reference.schemas import HealthResponse, Mode, PromptSuggestion, ScopePreference
 
@@ -71,6 +75,10 @@ def create_app(
     max_candidates: int = 12,
     cors_origins: Optional[list[str]] = None,
     overlay_max_side: int = 768,
+    matting_engine: Optional[Any] = None,
+    enable_matting: bool = False,
+    before_matting: Optional[Callable[[], None]] = None,
+    max_postprocess_side: int = 4096,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
     if not api_token or not api_token.strip() or len(api_token.strip()) < 16:
@@ -133,6 +141,7 @@ def create_app(
         sam_loaded = bool(getattr(sam_engine, "loaded", False)) if sam_engine else False
         qwen_loaded = bool(getattr(assistant, "loaded", False)) if assistant else False
         asst_avail = bool(getattr(assistant, "available", False)) if assistant else False
+        mat_loaded = bool(getattr(matting_engine, "loaded", False)) if matting_engine else False
 
         return HealthResponse(
             status="ok",
@@ -141,6 +150,9 @@ def create_app(
             qwen_loaded=qwen_loaded,
             prompt_assistant_available=asst_avail,
             busy=lock.locked(),
+            matting_enabled=bool(enable_matting and matting_engine is not None),
+            matting_loaded=mat_loaded,
+            dewarp_available=True,
         )
 
     @app.post("/api/v1/assistant/prompt", response_model=PromptSuggestion)
@@ -337,6 +349,269 @@ def create_app(
             raise
         except Exception:
             logger.exception("Unexpected error during segmentation inference")
+            raise HTTPException(status_code=500, detail="Internal server error")
+        finally:
+            lock.release()
+
+    @app.post("/api/v1/postprocess/matte")
+    def postprocess_matte(
+        image: UploadFile = File(...),
+        mask: UploadFile = File(...),
+        erode_kernel_px: Optional[int] = Form(3),
+        dilate_kernel_px: Optional[int] = Form(5),
+        erode_iterations: Optional[int] = Form(1),
+        dilate_iterations: Optional[int] = Form(1),
+        crop_padding_px: Optional[int] = Form(32),
+        return_debug: Optional[bool] = Form(True),
+        _: None = Depends(verify_auth),
+    ) -> Response:
+        """Run edge refinement using ViTMatte matting engine."""
+        if not enable_matting or matting_engine is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Edge refinement (ViTMatte) is disabled on this server",
+            )
+
+        k_erode = 3 if erode_kernel_px is None else erode_kernel_px
+        k_dilate = 5 if dilate_kernel_px is None else dilate_kernel_px
+        it_erode = 1 if erode_iterations is None else erode_iterations
+        it_dilate = 1 if dilate_iterations is None else dilate_iterations
+        pad_crop = 32 if crop_padding_px is None else crop_padding_px
+        ret_debug = True if return_debug is None else return_debug
+
+        if k_erode < 1 or k_erode > 51 or k_erode % 2 == 0:
+            raise HTTPException(
+                status_code=422,
+                detail=f"erode_kernel_px must be an odd positive integer in [1, 51], got {k_erode}",
+            )
+        if k_dilate < 1 or k_dilate > 51 or k_dilate % 2 == 0:
+            raise HTTPException(
+                status_code=422,
+                detail=f"dilate_kernel_px must be an odd positive integer in [1, 51], got {k_dilate}",
+            )
+        if it_erode < 0 or it_erode > 10:
+            raise HTTPException(
+                status_code=422,
+                detail=f"erode_iterations must be an integer in [0, 10], got {it_erode}",
+            )
+        if it_dilate < 0 or it_dilate > 10:
+            raise HTTPException(
+                status_code=422,
+                detail=f"dilate_iterations must be an integer in [0, 10], got {it_dilate}",
+            )
+        if pad_crop < 0 or pad_crop > 256:
+            raise HTTPException(
+                status_code=422,
+                detail=f"crop_padding_px must be an integer in [0, 256], got {pad_crop}",
+            )
+
+        img = _read_and_validate_image(image, max_upload_mb)
+        mask_img = _read_and_validate_image(mask, max_upload_mb)
+
+        if (img.width, img.height) != (mask_img.width, mask_img.height):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Image size ({img.width}, {img.height}) and mask size ({mask_img.width}, {mask_img.height}) do not match",
+            )
+
+        if img.width > max_postprocess_side or img.height > max_postprocess_side:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Image side ({max(img.width, img.height)}) exceeds maximum allowed postprocess side of {max_postprocess_side}px",
+            )
+
+        mask_gray = mask_img.convert("L")
+        mask_arr = np.array(mask_gray) > 127
+        if not np.any(mask_arr):
+            raise HTTPException(
+                status_code=422,
+                detail="Mask is empty (contains no foreground pixels)",
+            )
+
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGB")
+
+        if not lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="busy")
+
+        t0 = time.perf_counter()
+        try:
+            if before_matting is not None:
+                before_matting()
+
+            if not getattr(matting_engine, "loaded", False):
+                try:
+                    matting_engine.load()
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"Failed to load matting engine: {exc}",
+                    )
+
+            matte_out = run_matte(
+                img,
+                mask_arr,
+                matting_engine,
+                erode_kernel_px=k_erode,
+                dilate_kernel_px=k_dilate,
+                erode_iterations=it_erode,
+                dilate_iterations=it_dilate,
+                crop_padding_px=pad_crop,
+            )
+            zip_bytes = build_matte_zip(matte_out, return_debug=ret_debug)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+            logger.info(
+                "postprocess matte finished: image_size=%s crop_box=%s return_debug=%s elapsed_ms=%.1f zip_bytes=%d",
+                [img.width, img.height],
+                matte_out.crop_box_xyxy_px,
+                ret_debug,
+                elapsed_ms,
+                len(zip_bytes),
+            )
+
+            return Response(
+                content=zip_bytes,
+                media_type="application/zip",
+                headers={"Content-Disposition": 'attachment; filename="postprocess_matte.zip"'},
+            )
+        except MattingOOMError:
+            raise HTTPException(
+                status_code=507,
+                detail="GPU out of memory during edge refinement; original SAM cutout is unchanged",
+            )
+        except MattingNotLoadedError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+        except (ValueError, EmptyMaskError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("Unexpected error during edge refinement")
+            raise HTTPException(status_code=500, detail="Internal server error")
+        finally:
+            lock.release()
+
+    @app.post("/api/v1/postprocess/dewarp")
+    def postprocess_dewarp(
+        image: UploadFile = File(...),
+        alpha: UploadFile = File(...),
+        mode: str = Form(...),
+        source_points: str = Form(...),
+        target_points: Optional[str] = Form(None),
+        output_size: Optional[str] = Form(None),
+        interpolation: Optional[str] = Form("linear"),
+        _: None = Depends(verify_auth),
+    ) -> Response:
+        """Run geometry dewarp (perspective or TPS mesh warp)."""
+        mode_clean = (mode or "").strip().lower()
+        if mode_clean not in ("perspective", "tps"):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid mode '{mode_clean}'. Allowed: ['perspective', 'tps']",
+            )
+
+        interp_clean = (interpolation or "linear").strip().lower()
+        if interp_clean not in ("linear", "cubic"):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid interpolation '{interp_clean}'. Allowed: ['linear', 'cubic']",
+            )
+
+        if not source_points or not source_points.strip():
+            raise HTTPException(status_code=422, detail="source_points is required")
+        try:
+            parsed_src = json.loads(source_points)
+        except Exception:
+            raise HTTPException(status_code=422, detail="source_points must be a valid JSON array")
+        if not isinstance(parsed_src, list):
+            raise HTTPException(status_code=422, detail="source_points must be a JSON array")
+
+        if mode_clean == "tps":
+            if not target_points or not target_points.strip():
+                raise HTTPException(status_code=422, detail="target_points is required for tps mode")
+            try:
+                parsed_dst = json.loads(target_points)
+            except Exception:
+                raise HTTPException(status_code=422, detail="target_points must be a valid JSON array")
+            if not isinstance(parsed_dst, list):
+                raise HTTPException(status_code=422, detail="target_points must be a JSON array")
+
+            if not output_size or not output_size.strip():
+                raise HTTPException(status_code=422, detail="output_size is required for tps mode")
+            try:
+                parsed_out = json.loads(output_size)
+            except Exception:
+                raise HTTPException(status_code=422, detail="output_size must be a valid JSON array [w, h]")
+            if not isinstance(parsed_out, list) or len(parsed_out) != 2:
+                raise HTTPException(status_code=422, detail="output_size must be a JSON array of 2 integers [w, h]")
+        else:
+            parsed_dst = None
+            parsed_out = None
+            if output_size and output_size.strip():
+                try:
+                    parsed_out = json.loads(output_size)
+                except Exception:
+                    raise HTTPException(status_code=422, detail="output_size must be a valid JSON array [w, h]")
+                if not isinstance(parsed_out, list) or len(parsed_out) != 2:
+                    raise HTTPException(status_code=422, detail="output_size must be a JSON array of 2 integers [w, h]")
+
+        img = _read_and_validate_image(image, max_upload_mb)
+        alpha_img = _read_and_validate_image(alpha, max_upload_mb)
+
+        if (img.width, img.height) != (alpha_img.width, alpha_img.height):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Image size ({img.width}, {img.height}) and alpha size ({alpha_img.width}, {alpha_img.height}) do not match",
+            )
+
+        if img.width > max_postprocess_side or img.height > max_postprocess_side:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Image side ({max(img.width, img.height)}) exceeds maximum allowed postprocess side of {max_postprocess_side}px",
+            )
+
+        alpha_arr = np.array(alpha_img.convert("L"))
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGB")
+
+        if not lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="busy")
+
+        t0 = time.perf_counter()
+        try:
+            dewarp_out = run_dewarp(
+                img,
+                alpha_arr,
+                mode=mode_clean,
+                source_points=parsed_src,
+                target_points=parsed_dst,
+                output_size=parsed_out,
+                interpolation=interp_clean,
+            )
+            zip_bytes = build_dewarp_zip(dewarp_out)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+            logger.info(
+                "postprocess dewarp finished: mode=%s image_size=%s output_size=%s elapsed_ms=%.1f zip_bytes=%d",
+                mode_clean,
+                [img.width, img.height],
+                [dewarp_out.rgb.width, dewarp_out.rgb.height],
+                elapsed_ms,
+                len(zip_bytes),
+            )
+
+            return Response(
+                content=zip_bytes,
+                media_type="application/zip",
+                headers={"Content-Disposition": 'attachment; filename="postprocess_dewarp.zip"'},
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("Unexpected error during dewarp")
             raise HTTPException(status_code=500, detail="Internal server error")
         finally:
             lock.release()

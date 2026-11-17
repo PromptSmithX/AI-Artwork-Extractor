@@ -72,6 +72,9 @@ class HealthResponse(BaseModel):
     qwen_loaded: bool = False
     prompt_assistant_available: bool = False
     busy: bool = False
+    matting_enabled: bool = False
+    matting_loaded: bool = False
+    dewarp_available: bool = False
 
 
 class CandidateMeta(BaseModel):
@@ -113,3 +116,31 @@ class SegmentMetadata(BaseModel):
 
 class ErrorResponse(BaseModel):
     detail: str
+
+
+class MatteMetadata(BaseModel):
+    operation: str = "matte"
+    image_size: List[int] = Field(..., min_length=2, max_length=2, description="[width, height] of the input image")
+    crop_box_xyxy_px: List[int] = Field(..., min_length=4, max_length=4, description="[x0, y0, x1, y1) ROI")
+    files: dict = Field(default_factory=dict, description="Relative names inside the ZIP")
+    warnings: List[str] = Field(default_factory=list)
+    elapsed_ms: float = 0.0
+    model_id: str = ""
+    dtype: str = "float32"
+    device: str = "cpu"
+    trimap_params: dict = Field(default_factory=dict)
+    crop_padding_px: int = 32
+
+
+class DewarpMetadata(BaseModel):
+    operation: str = "dewarp"
+    mode: str = "perspective"
+    image_size: List[int] = Field(..., min_length=2, max_length=2, description="[width, height] of the input image")
+    crop_box_xyxy_px: Optional[List[int]] = Field(default=None, description="[x0, y0, x1, y1) ROI or null")
+    output_size: List[int] = Field(..., min_length=2, max_length=2, description="[width, height] of the output image")
+    files: dict = Field(default_factory=dict, description="Relative names inside the ZIP")
+    warnings: List[str] = Field(default_factory=list)
+    elapsed_ms: float = 0.0
+    interpolation: str = "linear"
+    geometry: dict = Field(default_factory=dict, description="Homography or TPS geometry details")
+
