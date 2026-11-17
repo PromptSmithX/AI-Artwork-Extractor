@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  composeFullAlphaMask,
   composeFullCutout,
+  composeFullRefinedCutout,
   setCanvasFactory,
   setImageBitmapLoader,
   type Canvas2DContextLike,
@@ -149,6 +151,60 @@ describe('composeFullCutout', () => {
       expect(readData[1]).toBe(0)
       expect(readData[2]).toBe(0)
       expect(readData[3]).toBe(255)
+    })
+  })
+
+  describe('composeFullAlphaMask and composeFullRefinedCutout', () => {
+    it('composeFullAlphaMask fills black background and draws crop at coordinates', async () => {
+      const mockBlob = new Blob(['mask-png'], { type: 'image/png' })
+      const drawImageSpy = vi.fn()
+      const fillRectSpy = vi.fn()
+      const mockBitmap = { close: vi.fn() }
+
+      const mockContext: Canvas2DContextLike = {
+        drawImage: drawImageSpy,
+        fillRect: fillRectSpy,
+      }
+
+      const mockCanvas: CanvasElementLike = {
+        width: 1000,
+        height: 800,
+        getContext: vi.fn().mockReturnValue(mockContext),
+        convertToBlob: vi.fn().mockResolvedValue(mockBlob),
+      }
+
+      setCanvasFactory(vi.fn().mockReturnValue(mockCanvas))
+      setImageBitmapLoader(vi.fn().mockResolvedValue(mockBitmap))
+
+      const cropBlob = new Blob(['alpha'], { type: 'image/png' })
+      const res = await composeFullAlphaMask(cropBlob, [100, 150, 400, 500], [1000, 800])
+
+      expect(fillRectSpy).toHaveBeenCalledWith(0, 0, 1000, 800)
+      expect(mockContext.fillStyle).toBe('#000000')
+      expect(drawImageSpy).toHaveBeenCalledWith(mockBitmap, 100, 150)
+      expect(res).toBe(mockBlob)
+    })
+
+    it('composeFullRefinedCutout reuses composeFullCutout', async () => {
+      const mockBlob = new Blob(['cutout-png'], { type: 'image/png' })
+      const drawImageSpy = vi.fn()
+      const mockBitmap = { close: vi.fn() }
+
+      const mockCanvas: CanvasElementLike = {
+        width: 800,
+        height: 600,
+        getContext: vi.fn().mockReturnValue({ drawImage: drawImageSpy }),
+        convertToBlob: vi.fn().mockResolvedValue(mockBlob),
+      }
+
+      setCanvasFactory(vi.fn().mockReturnValue(mockCanvas))
+      setImageBitmapLoader(vi.fn().mockResolvedValue(mockBitmap))
+
+      const cropBlob = new Blob(['cutout'], { type: 'image/png' })
+      const res = await composeFullRefinedCutout(cropBlob, [50, 60, 200, 250], [800, 600])
+
+      expect(drawImageSpy).toHaveBeenCalledWith(mockBitmap, 50, 60)
+      expect(res).toBe(mockBlob)
     })
   })
 })

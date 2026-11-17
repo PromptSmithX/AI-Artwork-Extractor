@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from './errors'
 import { createApiClient } from './client'
 import * as zipParser from '../zip/parseResult'
+import * as postprocessParser from '../zip/parsePostprocess'
 import type { SegmentResult } from '../types'
 
 describe('createApiClient', () => {
@@ -157,11 +158,13 @@ describe('createApiClient', () => {
 
   describe('status code and error mappings', () => {
     const setupResponse = (status: number, body: string, headers: Record<string, string> = {}) => {
-      globalThis.fetch = vi.fn().mockResolvedValue(
-        new Response(body, {
-          status,
-          headers: { 'content-type': 'application/json', ...headers },
-        }),
+      globalThis.fetch = vi.fn().mockImplementation(() =>
+        Promise.resolve(
+          new Response(body, {
+            status,
+            headers: { 'content-type': 'application/json', ...headers },
+          }),
+        ),
       )
     }
 
@@ -235,6 +238,108 @@ describe('createApiClient', () => {
       await expect(client.segment({ image: new Blob(), filename: 'a.png', mode: 'text', prompt: 'cat' })).rejects.toSatisfy(
         (err: ApiError) => err.kind === 'sam_unavailable' && err.status === 503,
       )
+    })
+
+    it('maps 503 on postprocess to feature_unavailable', async () => {
+      setupResponse(503, JSON.stringify({ detail: 'ViTMatte disabled' }))
+      const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'token', timeoutMs: 5000 })
+
+      await expect(client.postprocessMatte({ image: new Blob(), mask: new Blob() })).rejects.toSatisfy(
+        (err: ApiError) => err.kind === 'feature_unavailable' && err.status === 503,
+      )
+
+      await expect(client.postprocessDewarp({ image: new Blob(), alpha: new Blob(), mode: 'perspective', sourcePoints: [[0, 0]] })).rejects.toSatisfy(
+        (err: ApiError) => err.kind === 'feature_unavailable' && err.status === 503,
+      )
+    })
+
+    it('maps 507 on postprocess to out_of_memory', async () => {
+      setupResponse(507, JSON.stringify({ detail: 'GPU out of memory during edge refinement' }))
+      const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'token', timeoutMs: 5000 })
+
+      await expect(client.postprocessMatte({ image: new Blob(), mask: new Blob() })).rejects.toSatisfy(
+        (err: ApiError) => err.kind === 'out_of_memory' && err.status === 507,
+      )
+    })
+
+    it('postprocessMatte sends multipart fields and parses response', async () => {
+      const mockResult = { metadata: { operation: 'matte' }, urls: {}, blobs: {}, zipBlob: new Blob(), dispose: vi.fn() }
+      vi.spyOn(postprocessParser, 'parseMatteZip').mockResolvedValue(mockResult as any)
+
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(new Blob(['fake-zip']), {
+          status: 200,
+          headers: { 'content-type': 'application/zip' },
+        }),
+      )
+      globalThis.fetch = fetchMock
+
+      const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'my-token', timeoutMs: 5000 })
+      const res = await client.postprocessMatte({
+        image: new Blob(['img']),
+        filename: 'product.png',
+        mask: new Blob(['mask']),
+        maskFilename: 'mask.png',
+        erodeKernelPx: 3,
+        dilateKernelPx: 5,
+        erodeIterations: 1,
+        dilateIterations: 2,
+        cropPaddingPx: 32,
+        returnDebug: true,
+      })
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const [url, init] = fetchMock.mock.calls[0]
+      expect(url).toBe('http://localhost:8000/api/v1/postprocess/matte')
+      expect(init.headers['Authorization']).toBe('Bearer my-token')
+      const formData: FormData = init.body
+      expect(formData.get('image')).toBeInstanceOf(Blob)
+      expect(formData.get('mask')).toBeInstanceOf(Blob)
+      expect(formData.get('erode_kernel_px')).toBe('3')
+      expect(formData.get('dilate_kernel_px')).toBe('5')
+      expect(formData.get('erode_iterations')).toBe('1')
+      expect(formData.get('dilate_iterations')).toBe('2')
+      expect(formData.get('crop_padding_px')).toBe('32')
+      expect(formData.get('return_debug')).toBe('true')
+      expect(res).toBe(mockResult)
+    })
+
+    it('postprocessDewarp sends multipart fields and parses response', async () => {
+      const mockResult = { metadata: { operation: 'dewarp' }, geometry: {}, urls: {}, blobs: {}, zipBlob: new Blob(), dispose: vi.fn() }
+      vi.spyOn(postprocessParser, 'parseDewarpZip').mockResolvedValue(mockResult as any)
+
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(new Blob(['fake-zip']), {
+          status: 200,
+          headers: { 'content-type': 'application/zip' },
+        }),
+      )
+      globalThis.fetch = fetchMock
+
+      const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'my-token', timeoutMs: 5000 })
+      const res = await client.postprocessDewarp({
+        image: new Blob(['img']),
+        alpha: new Blob(['alpha']),
+        mode: 'tps',
+        sourcePoints: [[10, 20], [30, 40], [50, 60], [70, 80]],
+        targetPoints: [[10, 20], [30, 40], [50, 60], [70, 80]],
+        outputSize: [400, 300],
+        interpolation: 'linear',
+      })
+
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const [url, init] = fetchMock.mock.calls[0]
+      expect(url).toBe('http://localhost:8000/api/v1/postprocess/dewarp')
+      expect(init.headers['Authorization']).toBe('Bearer my-token')
+      const formData: FormData = init.body
+      expect(formData.get('image')).toBeInstanceOf(Blob)
+      expect(formData.get('alpha')).toBeInstanceOf(Blob)
+      expect(formData.get('mode')).toBe('tps')
+      expect(formData.get('source_points')).toBe(JSON.stringify([[10, 20], [30, 40], [50, 60], [70, 80]]))
+      expect(formData.get('target_points')).toBe(JSON.stringify([[10, 20], [30, 40], [50, 60], [70, 80]]))
+      expect(formData.get('output_size')).toBe(JSON.stringify([400, 300]))
+      expect(formData.get('interpolation')).toBe('linear')
+      expect(res).toBe(mockResult)
     })
 
     it('maps 500 to server', async () => {

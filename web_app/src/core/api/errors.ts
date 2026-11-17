@@ -13,6 +13,8 @@ export type ApiErrorKind =
   | 'assistant_bad_output' // 502 JSON from /assistant/prompt
   | 'assistant_unavailable' // 503 from /assistant/prompt
   | 'sam_unavailable' // 503 from /segment
+  | 'feature_unavailable' // 503 from /postprocess/* or feature disabled/unavailable
+  | 'out_of_memory' // 507 from postprocess
   | 'server' // 500 / other
 
 export class ApiError extends Error {
