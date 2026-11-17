@@ -716,68 +716,84 @@ export const useAppStore = create<AppState>()((set, get) => ({
     const preview = postprocess.refinePreview
     if (!preview) return
 
-    if (postprocess.flattened) {
-      const flattened = postprocess.flattened
-      const cropBox = preview.metadata.crop_box_xyxy_px
-      const outSize: [number, number] = [
-        flattened.metadata.output_size[0],
-        flattened.metadata.output_size[1],
-      ]
+    try {
+      if (postprocess.flattened) {
+        const flattened = postprocess.flattened
+        const cropBox = preview.metadata.crop_box_xyxy_px
+        const outSize: [number, number] = [
+          flattened.metadata.output_size[0],
+          flattened.metadata.output_size[1],
+        ]
 
-      const newCutoutBlob = await composeFullCutout(
-        preview.blobs.refined_cutout,
-        cropBox,
-        outSize,
-      )
-      const newAlphaBlob = await composeFullAlphaMask(
-        preview.blobs.refined_alpha,
-        cropBox,
-        outSize,
-      )
+        const newCutoutBlob = await composeFullCutout(
+          preview.blobs.refined_cutout,
+          cropBox,
+          outSize,
+        )
+        const newAlphaBlob = await composeFullAlphaMask(
+          preview.blobs.refined_alpha,
+          cropBox,
+          outSize,
+        )
 
-      if (flattened.urls.warped_cutout) {
-        URL.revokeObjectURL(flattened.urls.warped_cutout)
+        const newCutoutUrl = URL.createObjectURL(newCutoutBlob)
+        const newAlphaUrl = URL.createObjectURL(newAlphaBlob)
+        const oldDispose = flattened.dispose
+
+        const newFlattened: DewarpResult = {
+          ...flattened,
+          blobs: {
+            ...flattened.blobs,
+            warped_cutout: newCutoutBlob,
+            warped_alpha: newAlphaBlob,
+          },
+          urls: {
+            ...flattened.urls,
+            warped_cutout: newCutoutUrl,
+            warped_alpha: newAlphaUrl,
+          },
+          dispose: () => {
+            URL.revokeObjectURL(newCutoutUrl)
+            URL.revokeObjectURL(newAlphaUrl)
+            oldDispose()
+          },
+        }
+
+        preview.dispose()
+
+        set((s) => ({
+          postprocess: {
+            ...s.postprocess,
+            flattened: newFlattened,
+            refinePreview: null,
+            refineStatus: 'idle',
+            refineError: null,
+            exportVersion: 'flattened',
+          },
+        }))
+      } else {
+        const prevRefined = postprocess.refined
+        if (prevRefined) {
+          prevRefined.dispose()
+        }
+
+        set((s) => ({
+          postprocess: {
+            ...s.postprocess,
+            refined: preview,
+            refinePreview: null,
+            refineStatus: 'idle',
+            refineError: null,
+            exportVersion: 'refined',
+          },
+        }))
       }
-      if (flattened.urls.warped_alpha) {
-        URL.revokeObjectURL(flattened.urls.warped_alpha)
-      }
-
-      const newCutoutUrl = URL.createObjectURL(newCutoutBlob)
-      const newAlphaUrl = URL.createObjectURL(newAlphaBlob)
-
-      flattened.blobs.warped_cutout = newCutoutBlob
-      flattened.urls.warped_cutout = newCutoutUrl
-      flattened.blobs.warped_alpha = newAlphaBlob
-      flattened.urls.warped_alpha = newAlphaUrl
-
-      const oldDispose = flattened.dispose
-      flattened.dispose = () => {
-        URL.revokeObjectURL(newCutoutUrl)
-        URL.revokeObjectURL(newAlphaUrl)
-        oldDispose()
-      }
-
-      preview.dispose()
-
+    } catch (err: unknown) {
       set((s) => ({
         postprocess: {
           ...s.postprocess,
-          refinePreview: null,
-          exportVersion: 'flattened',
-        },
-      }))
-    } else {
-      const prevRefined = postprocess.refined
-      if (prevRefined) {
-        prevRefined.dispose()
-      }
-
-      set((s) => ({
-        postprocess: {
-          ...s.postprocess,
-          refined: preview,
-          refinePreview: null,
-          exportVersion: 'refined',
+          refineStatus: 'error',
+          refineError: err instanceof ApiError ? err : new ApiError('server', null, String(err)),
         },
       }))
     }

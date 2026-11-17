@@ -287,18 +287,28 @@ export const PostprocessPanel: React.FC<PostprocessPanelProps> = ({
                   border: '1px solid var(--border-default)',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <Tabs<RefinePreviewTab>
-                    size="sm"
-                    activeTab={refineTab}
-                    onChange={setRefineTab}
-                    tabs={[
-                      { id: 'sam_mask', label: 'SAM Mask' },
-                      ...(postprocess.refinePreview.urls.trimap ? [{ id: 'trimap' as RefinePreviewTab, label: 'Trimap' }] : []),
-                      { id: 'refined_alpha', label: 'Refined Alpha' },
-                      { id: 'compare', label: 'Compare' },
-                    ]}
-                  />
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '4px',
+                  }}
+                >
+                  <div style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
+                    <Tabs<RefinePreviewTab>
+                      size="sm"
+                      activeTab={refineTab}
+                      onChange={setRefineTab}
+                      tabs={[
+                        { id: 'sam_mask', label: 'Mask' },
+                        ...(postprocess.refinePreview.urls.trimap ? [{ id: 'trimap' as RefinePreviewTab, label: 'Trimap' }] : []),
+                        { id: 'refined_alpha', label: 'Alpha' },
+                        { id: 'compare', label: 'Compare' },
+                      ]}
+                    />
+                  </div>
                   <BackgroundToggle value={bgMode} onChange={setBgMode} />
                 </div>
 
@@ -414,8 +424,8 @@ export const PostprocessPanel: React.FC<PostprocessPanelProps> = ({
               value={postprocess.flattenMode}
               onChange={setFlattenMode}
               options={[
-                { value: 'perspective', label: 'Perspective (4 corners)' },
-                { value: 'tps', label: 'Mesh / TPS (points)' },
+                { value: 'perspective', label: 'Perspective' },
+                { value: 'tps', label: 'Mesh (TPS)' },
               ]}
             />
 
@@ -573,17 +583,27 @@ export const PostprocessPanel: React.FC<PostprocessPanelProps> = ({
                   border: '1px solid var(--border-default)',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <Tabs<FlattenPreviewTab>
-                    size="sm"
-                    activeTab={flattenTab}
-                    onChange={setFlattenTab}
-                    tabs={[
-                      { id: 'cutout', label: 'Warped Cutout' },
-                      { id: 'rgb', label: 'Warped RGB' },
-                      { id: 'alpha', label: 'Warped Alpha' },
-                    ]}
-                  />
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '4px',
+                  }}
+                >
+                  <div style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
+                    <Tabs<FlattenPreviewTab>
+                      size="sm"
+                      activeTab={flattenTab}
+                      onChange={setFlattenTab}
+                      tabs={[
+                        { id: 'cutout', label: 'Cutout' },
+                        { id: 'rgb', label: 'RGB' },
+                        { id: 'alpha', label: 'Alpha' },
+                      ]}
+                    />
+                  </div>
                   <BackgroundToggle value={bgMode} onChange={setBgMode} />
                 </div>
 

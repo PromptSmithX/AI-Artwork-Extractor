@@ -109,4 +109,39 @@ describe('SvgFlattenOverlay', () => {
     // 2 source circles + 2 target circles = 4 circles
     expect(circles.length).toBe(4)
   })
+
+  it('orders polygon points cyclically and sets fill-rule so the full quad is shaded without self-intersection', () => {
+    const onAddPoint = vi.fn()
+    const onSourcePointsChange = vi.fn()
+
+    // Pass points in non-cyclic order: TL, TR, BL, BR (bowtie / hourglass order)
+    render(
+      <SvgFlattenOverlay
+        displayWidth={400}
+        displayHeight={300}
+        naturalWidth={800}
+        naturalHeight={600}
+        scale={0.5}
+        mode="perspective"
+        sourcePoints={[
+          [100, 100], // TL (scale 0.5 -> 50, 50)
+          [700, 100], // TR (scale 0.5 -> 350, 50)
+          [100, 500], // BL (scale 0.5 -> 50, 250)
+          [700, 500], // BR (scale 0.5 -> 350, 250)
+        ]}
+        targetPoints={[]}
+        onSourcePointsChange={onSourcePointsChange}
+        onAddPoint={onAddPoint}
+      />,
+    )
+
+    const polygon = screen.getByTestId('svg-flatten-overlay').querySelector('polygon')
+    expect(polygon).toBeInTheDocument()
+    expect(polygon?.getAttribute('fill-rule')).toBe('nonzero')
+    expect(polygon?.getAttribute('fill')).toBe('rgba(16, 185, 129, 0.15)')
+
+    // Verified points are reordered cyclically (TL -> TR -> BR -> BL)
+    // 50,50 -> 350,50 -> 350,250 -> 50,250
+    expect(polygon?.getAttribute('points')).toBe('50,50 350,50 350,250 50,250')
+  })
 })

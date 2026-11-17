@@ -861,10 +861,208 @@ describe('useAppStore', () => {
         }),
       )
 
+      const oldFlattened = useAppStore.getState().postprocess.flattened!
+      const oldCutoutBlob = oldFlattened.blobs.warped_cutout
+      const oldCutoutUrl = oldFlattened.urls.warped_cutout
+
       // Apply updates flattened version to carry matted alpha
       await useAppStore.getState().applyRefine()
       expect(useAppStore.getState().postprocess.exportVersion).toBe('flattened')
-      expect(useAppStore.getState().postprocess.flattened?.blobs.warped_cutout).toBe(composedBlob)
+      const newFlattened = useAppStore.getState().postprocess.flattened!
+      expect(newFlattened).not.toBe(oldFlattened)
+      expect(newFlattened.blobs.warped_cutout).toBe(composedBlob)
+      // Old object was not mutated
+      expect(oldFlattened.blobs.warped_cutout).toBe(oldCutoutBlob)
+      expect(oldFlattened.urls.warped_cutout).toBe(oldCutoutUrl)
+    })
+
+    it('creates a new flattened reference and does not mutate the old object when applying refine on flattened', async () => {
+      setupImageAndCandidate()
+
+      const oldDispose = vi.fn()
+      const origCutoutBlob = new Blob(['orig-warped-cutout'])
+      const origAlphaBlob = new Blob(['orig-warped-alpha'])
+      const origCutoutUrl = 'blob:orig-cutout'
+      const origAlphaUrl = 'blob:orig-alpha'
+
+      const existingFlattened: DewarpResult = {
+        metadata: {
+          operation: 'dewarp',
+          mode: 'perspective',
+          image_size: [400, 300],
+          output_size: [400, 300],
+          elapsed_ms: 15,
+          warnings: [],
+          files: {},
+          interpolation: 'linear',
+          geometry: {},
+        },
+        geometry: {},
+        blobs: {
+          warped_rgb: new Blob(['warped-rgb']),
+          warped_alpha: origAlphaBlob,
+          warped_cutout: origCutoutBlob,
+        },
+        urls: {
+          warped_rgb: 'blob:warped-rgb',
+          warped_alpha: origAlphaUrl,
+          warped_cutout: origCutoutUrl,
+        },
+        zipBlob: new Blob(),
+        dispose: oldDispose,
+      }
+
+      const mockMattePreview: MatteResult = {
+        metadata: {
+          operation: 'matte',
+          image_size: [400, 300],
+          crop_box_xyxy_px: [0, 0, 400, 300],
+          files: {},
+          warnings: [],
+          elapsed_ms: 25,
+          model_id: 'vitmatte-s',
+          dtype: 'fp32',
+          device: 'cpu',
+          trimap_params: {},
+          crop_padding_px: 32,
+        },
+        urls: { original_mask: 'm', refined_alpha: 'a', refined_cutout: 'c' },
+        blobs: {
+          original_mask: new Blob(),
+          refined_alpha: new Blob(['new-refined-alpha']),
+          refined_cutout: new Blob(['new-refined-cutout']),
+        },
+        zipBlob: new Blob(),
+        dispose: vi.fn(),
+      }
+
+      useAppStore.setState((s) => ({
+        postprocess: {
+          ...s.postprocess,
+          flattened: existingFlattened,
+          refinePreview: mockMattePreview,
+          refineStatus: 'idle',
+        },
+      }))
+
+      const composedCutoutBlob = new Blob(['composed-refined-cutout'])
+      const composedAlphaBlob = new Blob(['composed-refined-alpha'])
+      let callCount = 0
+      setCanvasFactory(() => ({
+        width: 400,
+        height: 300,
+        getContext: vi.fn().mockReturnValue({ drawImage: vi.fn(), fillRect: vi.fn() }),
+        convertToBlob: vi.fn().mockImplementation(() => {
+          callCount++
+          return Promise.resolve(callCount === 1 ? composedCutoutBlob : composedAlphaBlob)
+        }),
+      } as any))
+      setImageBitmapLoader(vi.fn().mockResolvedValue({ close: vi.fn() }))
+
+      const beforeFlattened = useAppStore.getState().postprocess.flattened!
+      await useAppStore.getState().applyRefine()
+
+      const afterFlattened = useAppStore.getState().postprocess.flattened!
+      // New object reference
+      expect(afterFlattened).not.toBe(beforeFlattened)
+      expect(afterFlattened.blobs.warped_cutout).toBe(composedCutoutBlob)
+      expect(afterFlattened.blobs.warped_alpha).toBe(composedAlphaBlob)
+
+      // Old object reference is completely unchanged
+      expect(beforeFlattened.blobs.warped_cutout).toBe(origCutoutBlob)
+      expect(beforeFlattened.blobs.warped_alpha).toBe(origAlphaBlob)
+      expect(beforeFlattened.urls.warped_cutout).toBe(origCutoutUrl)
+      expect(beforeFlattened.urls.warped_alpha).toBe(origAlphaUrl)
+      expect(beforeFlattened.dispose).toBe(oldDispose)
+
+      // Disposing the new flattened calls the old dispose too
+      afterFlattened.dispose()
+      expect(oldDispose).toHaveBeenCalledTimes(1)
+    })
+
+    it('catches composition failure in applyRefine, sets error state, and keeps previous versions', async () => {
+      setupImageAndCandidate()
+
+      const existingFlattened: DewarpResult = {
+        metadata: {
+          operation: 'dewarp',
+          mode: 'perspective',
+          image_size: [400, 300],
+          output_size: [400, 300],
+          elapsed_ms: 15,
+          warnings: [],
+          files: {},
+          interpolation: 'linear',
+          geometry: {},
+        },
+        geometry: {},
+        blobs: {
+          warped_rgb: new Blob(['warped-rgb']),
+          warped_alpha: new Blob(['warped-alpha']),
+          warped_cutout: new Blob(['warped-cutout']),
+        },
+        urls: {
+          warped_rgb: 'blob:warped-rgb',
+          warped_alpha: 'blob:warped-alpha',
+          warped_cutout: 'blob:warped-cutout',
+        },
+        zipBlob: new Blob(),
+        dispose: vi.fn(),
+      }
+
+      const mockMattePreview: MatteResult = {
+        metadata: {
+          operation: 'matte',
+          image_size: [400, 300],
+          crop_box_xyxy_px: [0, 0, 400, 300],
+          files: {},
+          warnings: [],
+          elapsed_ms: 25,
+          model_id: 'vitmatte-s',
+          dtype: 'fp32',
+          device: 'cpu',
+          trimap_params: {},
+          crop_padding_px: 32,
+        },
+        urls: { original_mask: 'm', refined_alpha: 'a', refined_cutout: 'c' },
+        blobs: {
+          original_mask: new Blob(),
+          refined_alpha: new Blob(['new-refined-alpha']),
+          refined_cutout: new Blob(['new-refined-cutout']),
+        },
+        zipBlob: new Blob(),
+        dispose: vi.fn(),
+      }
+
+      useAppStore.setState((s) => ({
+        postprocess: {
+          ...s.postprocess,
+          flattened: existingFlattened,
+          refinePreview: mockMattePreview,
+          refineStatus: 'idle',
+        },
+      }))
+
+      // Force canvas composition to reject
+      setCanvasFactory(() => ({
+        width: 400,
+        height: 300,
+        getContext: vi.fn().mockReturnValue({ drawImage: vi.fn(), fillRect: vi.fn() }),
+        convertToBlob: vi.fn().mockRejectedValue(new Error('Out of memory composition failure')),
+      } as any))
+      setImageBitmapLoader(vi.fn().mockResolvedValue({ close: vi.fn() }))
+
+      // applyRefine should NOT reject
+      await expect(useAppStore.getState().applyRefine()).resolves.toBeUndefined()
+
+      // Error state captured
+      const state = useAppStore.getState().postprocess
+      expect(state.refineStatus).toBe('error')
+      expect(state.refineError?.detail).toContain('Out of memory composition failure')
+
+      // Previous version preserved
+      expect(state.flattened).toBe(existingFlattened)
+      expect(state.flattened?.blobs.warped_cutout).toBe(existingFlattened.blobs.warped_cutout)
     })
 
     it('keeps previous versions on error and falls back exportVersion', async () => {

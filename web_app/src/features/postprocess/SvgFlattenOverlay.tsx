@@ -1,4 +1,4 @@
-import React, { useRef, useState, useCallback } from 'react'
+import React, { useRef, useState, useCallback, useMemo } from 'react'
 import type { FlattenMode } from '../../core/types'
 
 export interface SvgFlattenOverlayProps {
@@ -112,7 +112,25 @@ export const SvgFlattenOverlay: React.FC<SvgFlattenOverlayProps> = ({
   }
 
   // Generate polygon path for perspective points
-  const perspectivePointsStr = sourcePoints
+  // For 4 points, sort them cyclically around their centroid to ensure
+  // a strictly non-self-intersecting convex quadrilateral fill and outline (TL -> TR -> BR -> BL).
+  const perspectivePolygonPoints = useMemo(() => {
+    if (sourcePoints.length !== 4) {
+      return sourcePoints
+    }
+    const cx =
+      (sourcePoints[0][0] + sourcePoints[1][0] + sourcePoints[2][0] + sourcePoints[3][0]) / 4
+    const cy =
+      (sourcePoints[0][1] + sourcePoints[1][1] + sourcePoints[2][1] + sourcePoints[3][1]) / 4
+
+    return [...sourcePoints].sort((a, b) => {
+      const angleA = Math.atan2(a[1] - cy, a[0] - cx)
+      const angleB = Math.atan2(b[1] - cy, b[0] - cx)
+      return angleA - angleB
+    })
+  }, [sourcePoints])
+
+  const perspectivePointsStr = perspectivePolygonPoints
     .map(([nx, ny]) => `${nx * scale},${ny * scale}`)
     .join(' ')
 
@@ -145,6 +163,7 @@ export const SvgFlattenOverlay: React.FC<SvgFlattenOverlayProps> = ({
             <polygon
               points={perspectivePointsStr}
               fill={sourcePoints.length === 4 ? 'rgba(16, 185, 129, 0.15)' : 'none'}
+              fillRule="nonzero"
               stroke="#10b981"
               strokeWidth="2"
               strokeDasharray={sourcePoints.length === 4 ? undefined : '4 4'}
