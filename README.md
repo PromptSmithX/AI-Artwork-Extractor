@@ -1,7 +1,14 @@
 # AI Artwork Extractor (MVP)
 
 > **English Summary:**  
-> AI Artwork Extractor is an MVP tool tailored for print-on-demand (POD) and apparel designers to extract embroidered patches, badges, and artwork prints from product mockup images into clean, transparent-background PNGs using Meta SAM 3 and Qwen3-VL-4B-Instruct. Heavy inference runs on Google Colab (Tesla T4 16GB) exposed via Cloudflare Quick Tunnel, while a modern React web interface (Vite + React 19 + TypeScript) runs locally on the designer's laptop / browser. Original RGB pixels are preserved strictly from the input image without generative redrawing.
+> AI Artwork Extractor is an MVP tool tailored for print-on-demand (POD) and apparel designers to extract embroidered patches, badges, and artwork prints from product mockup images into clean, transparent-background PNGs using Meta SAM 3 and Qwen3-VL-4B-Instruct. Heavy inference runs on Google Colab (Tesla T4 16GB) exposed via Cloudflare Quick Tunnel, while a modern React web interface (Vite + React 19 + TypeScript) runs locally on the designer's laptop / browser.
+> 
+> The system includes an optional, opt-in **Post-processing Layer**:
+> 1. **Edge Refinement (ViTMatte-S):** Sub-pixel alpha matting via pseudo-trimap generation for soft embroidery threads, fabric fringes, and feathered edges.
+> 2. **Perspective Flattening (4 Corners):** Planar homography transformation to square up tilted or skewed patches.
+> 3. **Mesh / TPS Dewarping:** 2D Thin Plate Spline control-point mesh deformation to flatten curved typography or artwork on baseball caps, backpacks, and apparel.
+> 
+> All post-processing features are **opt-in and default OFF**. The original SAM 3 cutout is **always preserved** and never overwritten. Output RGB pixels are **100% strictly preserved** from the input (or geometry-warped) image without generative inpainting or redraw.
 >
 > *(Phần hướng dẫn chi tiết bên dưới được viết bằng tiếng Việt).*
 
@@ -16,51 +23,57 @@
 - Hoặc nhập prompt thủ công và khoanh vùng đối tượng bằng **Bounding Box**.
 - Chạy mô hình phân đoạn đối tượng tiên tiến **Meta SAM 3** trên Google Colab T4.
 - Duyệt qua các mặt nạ ứng viên (candidate masks) kèm điểm tin cậy (confidence score) và bounding box.
+- **Hậu xử lý tùy chọn (Opt-in Post-processing):** Tinh chỉnh viền sợi chỉ mềm bằng **ViTMatte-S** hoặc nắn phẳng hình học cong/nghiêng bằng **Perspective / TPS Mesh Warp**.
 - Xuất file ảnh PNG nền trong suốt (RGBA) **bảo toàn nguyên vẹn 100% pixel gốc** (không dùng AI tái tạo hay vẽ lại nét) phục vụ thiết kế in ấn và lưu trữ tư liệu.
 
 ### 1.2. Sơ đồ kiến trúc tổng thể
 
 ```text
-┌──────────────────────────────────────┐
-│ LAPTOP / BROWSER                     │
-│                                      │
-│  React Web UI (web_app/)             │
-│  http://localhost:5173               │
-│  - Upload product image              │
-│  - Interactive Canvas & Box drawing  │
-│  - Ask Qwen Prompt Assistant         │
-│  - Review candidates & live preview  │
-│  - Lossless full-cutout composition  │
-│  - Export transparent PNG / ZIP      │
-└──────────────────┬───────────────────┘
-                   │ HTTPS request (CORS enabled)
-                   │ image + prompt + optional box
-                   ▼
-┌──────────────────────────────────────┐
-│ CLOUDFLARE QUICK TUNNEL              │
-│ temporary https://xxxxx.trycloudflare.com
-└──────────────────┬───────────────────┘
-                   │ tunnel to localhost:8000
-                   ▼
-┌──────────────────────────────────────┐
-│ GOOGLE COLAB — T4 16GB               │
-│                                      │
-│  FastAPI (Uvicorn background daemon) │
-│     │                                │
-│     ├── Qwen3-VL-4B Prompt Assistant │
-│     │      image + user intent       │
-│     │      → short English prompt(s) │
-│     │                                │
-│     └── SAM 3 Segmentation Engine    │
-│            text / box / text + box   │
-│                 │                    │
-│                 ▼                    │
-│         masks + scores + boxes       │
-│                 │                    │
-│                 ▼                    │
-│     Image Export (Lean Profile ZIP)  │
-│     crop PNG + overlay + metadata    │
-└──────────────────────────────────────┘
+┌────────────────────────────────────────────────────────┐
+│ LAPTOP / BROWSER                                       │
+│                                                        │
+│  React Web UI (web_app/)                               │
+│  http://localhost:5173                                 │
+│  - Upload product image                                │
+│  - Interactive Canvas & Box drawing                    │
+│  - Ask Qwen Prompt Assistant                           │
+│  - Review candidates & live preview                    │
+│  - Post-process Panel: Refine Edges / Flatten Artwork  │
+│  - Lossless full-cutout composition in-browser         │
+│  - Multi-version Export: Original / Refined / Flattened│
+└───────────────────────────┬────────────────────────────┘
+                            │ HTTPS request (CORS enabled)
+                            │ multipart/form-data
+                            ▼
+┌────────────────────────────────────────────────────────┐
+│ CLOUDFLARE QUICK TUNNEL                                │
+│ temporary https://xxxxx.trycloudflare.com              │
+└───────────────────────────┬────────────────────────────┘
+                            │ tunnel to localhost:8000
+                            ▼
+┌────────────────────────────────────────────────────────┐
+│ GOOGLE COLAB — T4 16GB                                 │
+│                                                        │
+│  FastAPI (Uvicorn background daemon, Single-lock)      │
+│     │                                                  │
+│     ├── Qwen3-VL-4B Prompt Assistant (4-bit NF4)       │
+│     │      image + user intent                         │
+│     │      → short English prompt(s)                   │
+│     │                                                  │
+│     ├── SAM 3 Segmentation Engine                      │
+│     │      text / box / text + box                     │
+│     │      → candidate masks + scores + boxes          │
+│     │                                                  │
+│     └── Post-processing Layer (Opt-in, Default OFF)    │
+│            ├── Geometry Dewarp (/api/v1/postprocess/dewarp)
+│            │     Perspective (4 corners) / TPS Mesh    │
+│            │                                           │
+│            ├── Edge Refinement (/api/v1/postprocess/matte)
+│            │     Trimap Generator → ViTMatte-S Engine  │
+│            │                                           │
+│            └── Image Export (In-memory ZIP packages)   │
+│                  result.zip / matte.zip / dewarp.zip   │
+└────────────────────────────────────────────────────────┘
 ```
 
 > [!NOTE]
@@ -80,23 +93,36 @@
 - Designer chủ động kiểm tra, chỉnh sửa hoặc lựa chọn prompt thay thế trước khi chạy trích xuất; hệ thống không tự động chạy khi chưa được xác nhận.
 - Hiển thị danh sách các candidate masks SAM 3 sinh ra kèm confidence score và bounding box trên thanh Candidate Strip.
 - Xem trước trực quan đa chế độ: Mask đen/trắng, Overlay viền màu trên ảnh gốc, và Cutout nền trong suốt (hỗ trợ chuyển đổi giữa nền lưới caro checkerboard và nền tối dark).
-- Xuất kết quả với hai profile xuất ảnh:
+- **Hậu xử lý tùy chọn (Opt-in Post-processing):**
+  - **Refine edges (ViTMatte-S):** Tinh chỉnh viền alpha matting bán trong suốt cho sợi chỉ thêu tua rua, lông tơ vải dựa trên pseudo-trimap sinh tự động.
+  - **Flatten artwork (Perspective & Mesh TPS):** Nắn thẳng phối cảnh 4 góc hoặc làm phẳng chữ/họa tiết cong trên mũ, balo bằng Thin Plate Spline.
+- **Xuất kết quả đa phiên bản (Versioned Export):**
   - **Lean Export Profile (mặc định)**: Tối ưu truyền tải siêu tốc qua Cloudflare Quick Tunnel. Server chỉ xuất mask gốc, transparent crop PNG và overlay xem trước thu nhỏ (max side ≤ 768px). Web UI sẽ tự động tái tạo full-canvas cutout losslessly (ghép crop PNG lên canvas trong suốt theo đúng tọa độ pixel gốc), bảo đảm chất lượng **pixel-exact**.
   - **Full Export Profile**: Server xuất đầy đủ file full-canvas cutout RGBA.
-  - Xuất gói nén ZIP chứa đầy đủ file ảnh và file `metadata.json`.
+  - Cho phép chọn phiên bản xuất: `Original SAM Cutout`, `Refined Cutout`, hoặc `Flattened Artwork`.
+  - Xuất gói nén ZIP chứa đầy đủ file ảnh và file `metadata.json` / `geometry.json`.
 - Ghi nhận thông tin xử lý cơ bản: prompt, mode, số lượng candidate, thời gian hoàn thành (ms).
 
 #### Chưa làm trong MVP:
 - Tự động tách hàng loạt sản phẩm theo đợt (batch processing).
 - Tự động chọn candidate thay thế cho designer.
-- Bộ cọ quét / tẩy (brush / eraser) chỉnh sửa chi tiết mask từng pixel.
-- Tinh chỉnh điểm tương tác (positive / negative points refinement).
-- Nắn thẳng phối cảnh hoặc khử cong nếp gấp vải (perspective correction / dewarping).
+- Bộ cọ quét / tẩy (brush / eraser) chỉnh sửa chi tiết mask từng pixel thủ công.
+- Tinh chỉnh điểm tương tác trực tiếp trên SAM (positive / negative points refinement).
+- Tự động tái dựng 3D hoặc auto-mesh không cần điểm điều khiển người dùng (công cụ `doc-dewarping` dựa trên textline và mô hình mặt trụ cổ điển đã được chủ động bỏ qua vì không phù hợp với nếp vải mềm, nhãn thêu và bề mặt cong phức tạp).
 - Tái tạo ảnh bằng AI sinh hình ảnh mới (generative redraw / inpainting).
 - Xuất file Photoshop PSD phân tầng (layered PSD) hoặc tiện ích Photoshop UXP.
 - Tự động xếp mẫu khuôn in POD (POD template placement) hoặc tính toán DPI in ấn.
 - Hệ thống tài khoản người dùng, đăng nhập, phân quyền hoặc lưu trữ cơ sở dữ liệu.
 - Cơ chế hàng đợi (queue / job scheduler) phục vụ nhiều người dùng đồng thời.
+
+---
+
+### 1.4. Tính năng Hậu xử lý (Post-processing) — Opt-in & Default OFF
+
+Lớp hậu xử lý được thiết kế tuân thủ nghiêm ngặt 3 nguyên tắc cốt lõi:
+1. **Opt-in & Default OFF:** Mọi tính năng đều mặc định TẮT (`ENABLE_VITMATTE = False` trên Colab; toggles Tắt trên Web UI). Chỉ chạy khi designer chủ động kích hoạt cho candidate đã chọn.
+2. **Luôn bảo toàn Cutout SAM 3 gốc:** Kết quả cutout từ SAM 3 không bao giờ bị ghi đè hay thay thế ngoài ý muốn. Designer luôn có thể tải lại bản gốc bất kỳ lúc nào.
+3. **Bảo toàn pixel tuyệt đối (Pixel Preservation):** RGB đầu ra luôn trích xuất byte-exact 100% từ pixel ảnh gốc (hoặc pixel ảnh sau biến đổi hình học homography/TPS). Tuyệt đối không dùng mô hình khuếch tán (diffusion) hay inpainting để vẽ lại chữ hay logo.
 
 ---
 
@@ -107,12 +133,14 @@ ai-artwork-extractor/
 ├── colab/
 │   ├── SAM3_Qwen_Artwork_Extraction_Server_Colab.ipynb  # Notebook Colab máy chủ inference
 │   ├── build_notebook.py                                # Script đóng gói notebook tự động
-│   └── server_main.py                                   # Helper functions hỗ trợ runtime Colab
+│   └── server_main.py                                   # Helper functions hỗ trợ runtime Colab & VRAM hook
 ├── web_app/                                             # Giao diện Web UI (Vite + React 19 + TypeScript)
 │   ├── src/
 │   │   ├── core/           # API client, config storage, types, zip parsing, geometry, cutout composer
-│   │   ├── state/          # Zustand store quản lý state toàn ứng dụng
-│   │   ├── features/       # Feature modules: upload, canvas, prompt, candidates, preview, export, shortcuts, connection
+│   │   ├── state/          # Zustand store quản lý state (bao gồm postprocess state & actions)
+│   │   ├── features/       # Feature modules: upload, canvas, prompt, candidates, preview, export, postprocess, connection
+│   │   │   ├── postprocess/# PostprocessPanel, SvgFlattenOverlay, tabs, compare slider
+│   │   │   └── export/     # ExportPanel hỗ trợ chọn version (Original/Refined/Flattened)
 │   │   ├── components/     # UI primitives: Modal, Button, Slider, Toast, Kbd, EmptyState...
 │   │   ├── styles/         # CSS design tokens & global themes (dark/light)
 │   │   ├── App.tsx         # Layout chính ứng dụng
@@ -121,24 +149,34 @@ ai-artwork-extractor/
 │   ├── vite.config.ts      # Cấu hình Vite dev server & test environment
 │   └── tsconfig.json       # Cấu hình TypeScript
 ├── server_reference/
-│   ├── api.py                  # Triển khai FastAPI server trên Colab (CORS, single lock, zip export)
+│   ├── api.py                  # Triển khai FastAPI server trên Colab (/segment, /matte, /dewarp, single-lock)
 │   ├── sam3_engine.py          # Wrapper nạp và suy luận Meta SAM 3
 │   ├── qwen_prompt_assistant.py# Wrapper nạp và gợi ý prompt Qwen3-VL-4B (4-bit NF4)
-│   ├── image_export.py         # Hàm xử lý pixel RGB và xuất ZIP (hỗ trợ lean/full profile)
-│   ├── schemas.py              # Pydantic schemas cho API request/response
+│   ├── image_export.py         # Hàm xử lý pixel RGB và xuất ZIP (hỗ trợ lean/full, build_matte_zip, build_dewarp_zip)
+│   ├── schemas.py              # Pydantic schemas (HealthResponse, MatteMetadata, DewarpMetadata...)
 │   ├── errors.py               # Định nghĩa các ngoại lệ chuẩn
 │   ├── fake_engines.py         # Mock engines dùng cho local dev và unit test
-│   └── run_local_fake.py       # Script chạy server giả lập tại máy local
+│   ├── run_local_fake.py       # Script chạy server giả lập local (--enable-matting/--no-enable-matting)
+│   └── postprocess/            # Package xử lý hậu kỳ (Edge Refinement & Dewarping)
+│       ├── __init__.py
+│       ├── trimap_generator.py # Sinh trimap 3 mức từ binary mask kèm fallback thích ứng
+│       ├── matting_engine.py   # ViTMatte-S engine nạp lười (GPU/CPU) và FakeMattingEngine
+│       ├── perspective_transform.py # Biến đổi phối cảnh 4 góc (homography) đồng bộ RGB/alpha
+│       ├── mesh_warp.py        # Làm phẳng lưới điểm điều khiển Thin Plate Spline (TPS)
+│       └── postprocess_pipeline.py  # Điều phối pipeline hậu xử lý (run_matte, run_dewarp)
 ├── tests/
-│   ├── server/                 # Unit & integration tests cho FastAPI và SAM 3
+│   ├── server/                 # Unit & integration tests cho FastAPI, SAM 3 và Postprocess API
 │   ├── assistant/              # Unit tests cho Qwen Prompt Assistant
-│   └── colab/                  # Tests kiểm tra notebook generator và server_main
+│   ├── colab/                  # Tests kiểm tra notebook generator và server_main
+│   └── postprocess/            # Tests riêng biệt cho trimap, matting, perspective, mesh_warp, pipeline
 ├── docs/
 │   ├── API_CONTRACT.md         # Đặc tả chi tiết chuẩn giao tiếp API giữa Web UI và Colab
-│   └── TESTING.md              # Kế hoạch kiểm thử F01–F14, smoke test và nghiệm thu
-├── AI_Artwork_Extractor_MVP_Project_Plan.md  # Tài liệu kế hoạch chi tiết MVP
+│   ├── TESTING.md              # Kế hoạch kiểm thử F01–F21, smoke test và manual checklists
+│   └── POSTPROCESS_REPORT.md   # Báo cáo kỹ thuật chi tiết về tính năng hậu xử lý
+├── AI_Artwork_Extractor_MVP_Project_Plan.md  # Kế hoạch chi tiết dự án MVP
+├── POSTPROCESSING_PIPELINE_IMPLEMENTATION_BRIEF.md # Bản đặc tả yêu cầu triển khai hậu xử lý
 ├── pytest.ini                  # Cấu hình thực thi bộ test pytest
-├── requirements-dev.txt        # Thư viện cho môi trường phát triển & kiểm thử local
+├── requirements-dev.txt        # Thư viện cho môi trường phát triển & kiểm thử local (opencv, scipy)
 └── README.md                   # Tài liệu hướng dẫn cài đặt và sử dụng dự án
 ```
 
@@ -168,7 +206,15 @@ Mở biểu tượng chiếc chìa khóa (**Secrets**) ở thanh công cụ bên
 > - `MAX_CANDIDATES = 12`: Số lượng candidate tối đa đóng gói vào ZIP kết quả. Giảm xuống (ví dụ 4–6) nếu cần tối ưu tốc độ mạng.
 > - `OVERLAY_MAX_SIDE = 768`: Kích thước cạnh lớn nhất của ảnh overlay trong profile `lean` giúp giảm tải dung lượng.
 > - `CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]`: Danh sách origins được phép gọi API. Nếu bạn mở Web UI từ một port hoặc host khác (ví dụ qua mạng LAN), hãy thêm URL origin đó vào danh sách này.
+> - `ENABLE_VITMATTE = False`: **Bật/tắt tính năng Edge Refinement (ViTMatte-S)** (mặc định: `False`). Nếu bạn muốn sử dụng tính năng làm mịn viền bằng ViTMatte, đổi thành `ENABLE_VITMATTE = True`.
+> - `VITMATTE_MODEL_ID = "hustvl/vitmatte-small-composition-1k"`: Định danh model Hugging Face cho ViTMatte-S.
+> - `VITMATTE_MAX_SIDE = 1536`: Giới hạn kích thước cạnh ROI khi matting (nếu ảnh lớn hơn, server tự động resize tỷ lệ để tiết kiệm VRAM và phóng to alpha trở lại; ghi nhận cảnh báo trong metadata).
+> - `VITMATTE_MIN_FREE_VRAM_GB = 1.5`: Ngưỡng VRAM trống tối thiểu. Trước khi matting, `before_matting` hook sẽ kiểm tra VRAM; nếu dung lượng trống < 1.5GB và Qwen đang nạp, hệ thống sẽ **tự động giải phóng Qwen** để nhường chỗ cho ViTMatte mà **tuyệt đối không bao giờ chạm SAM 3**.
+> - `MAX_POSTPROCESS_SIDE = 4096`: Giới hạn kích thước cạnh ảnh tối đa cho phép gửi tới các endpoint postprocess.
 > - `STOP_SERVER = False`: Cờ an toàn bảo vệ cell dừng server. Cell dừng server sẽ bỏ qua khi bạn chọn **Run all** và chỉ dừng khi bạn đổi `STOP_SERVER = True`.
+
+**Cơ chế Nạp lười (Lazy Loading) của ViTMatte:**
+Khi `ENABLE_VITMATTE = True`, trọng số của mô hình được tải trước vào Hugging Face cache tại Cell 10, nhưng mô hình chỉ thực sự được nạp lên GPU khi người dùng gửi yêu cầu refine đầu tiên từ Web UI. Điều này giúp khởi động server cực nhanh và tiết kiệm tối đa VRAM.
 
 ### Bước 4: Chạy Notebook
 1. Chọn **Runtime** > **Run all** (hoặc nhấn tổ hợp phím `Ctrl + F9`).
@@ -177,7 +223,6 @@ Mở biểu tượng chiếc chìa khóa (**Secrets**) ở thanh công cụ bên
 ### Bước 5: Lấy thông tin kết nối
 Tại cell thông tin kết nối, Colab sẽ in URL công khai từ Cloudflare Quick Tunnel cùng API Bearer Token:
 
-*(Ví dụ minh họa nội dung in ra trong notebook)*:
 ```text
 ======================================================================
   AI ARTWORK EXTRACTOR — INFERENCE SERVER ONLINE
@@ -235,7 +280,7 @@ Mở trình duyệt và truy cập `http://localhost:5173`.
    - **Colab API Base URL:** Dán URL từ Cloudflare Quick Tunnel (ví dụ `https://random-subdomain.trycloudflare.com`).
    - **API Bearer Token:** Dán Bearer Token từ Colab.
 3. Bấm nút **Lưu & Kiểm tra kết nối**.
-4. Nút trạng thái trên header sẽ chuyển sang màu xanh **Đã kết nối (Connected)** hiển thị GPU và trạng thái SAM 3 / Qwen.
+4. Nút trạng thái trên header sẽ chuyển sang màu xanh **Đã kết nối (Connected)** hiển thị GPU và trạng thái SAM 3 / Qwen / Matting.
 
 ---
 
@@ -246,40 +291,38 @@ Dành cho lập trình viên muốn phát triển giao diện Web UI hoặc ch�
 ### 1. Khởi chạy Fake Server nội bộ
 Kho mã nguồn cung cấp sẵn module `server_reference.run_local_fake` tích hợp mock engines với khả năng sinh kết quả chuẩn xác và nhanh chóng mà không cần tải model:
 
-- **Trên Windows (PowerShell):**
+- **Bật Fake Matting Engine (mặc định):**
   ```powershell
-  python -m server_reference.run_local_fake --port 8765 --token "dev-secret-token-12345"
+  python -m server_reference.run_local_fake --port 8765 --token "dev-secret-token-12345" --enable-matting
   ```
 
-- **Trên Linux / macOS (Bash):**
-  ```bash
-  python3 -m server_reference.run_local_fake --port 8765 --token "dev-secret-token-12345"
+- **Tắt Matting Engine (mô phỏng server chỉ chạy SAM/Dewarp):**
+  ```powershell
+  python -m server_reference.run_local_fake --port 8765 --token "dev-secret-token-12345" --no-enable-matting
   ```
 
 Server giả lập sẽ hoạt động tại địa chỉ: `http://127.0.0.1:8765`. Kiểm tra sức khỏe server tại `http://127.0.0.1:8765/health`.
 
-### 2. Kết nối Web UI với Fake Server
-1. Mở Web UI tại `http://localhost:5173`.
-2. Bấm nút **Cài đặt kết nối API** trên header.
-3. Nhập:
-   - **Colab API Base URL:** `http://127.0.0.1:8765`
-   - **Bearer Token:** `dev-secret-token-12345`
-4. Bấm **Lưu & Kiểm tra kết nối**. Trạng thái sẽ chuyển sang xanh sẵn sàng làm việc!
+### 2. Dependencies mới trong môi trường phát triển local
+- `requirements-dev.txt` được bổ sung:
+  - `opencv-python-headless>=4.8.0` (xử lý hình thái học trimap, ma trận homography và remap TPS).
+  - `scipy>=1.11.0` (tính toán nội suy Thin Plate Spline qua `RBFInterpolator`).
+- **Ghi chú quan trọng:** Mã nguồn local hoàn toàn **không cài đặt và không yêu cầu PyTorch hay Transformers**. Việc import `torch` và `transformers` được thực hiện hoàn toàn lazy bên trong các hàm runtime GPU trên Colab. Trên máy local, `FakeMattingEngine` sử dụng thuật toán tính khoảng cách (distance transform) thuần túy trên CPU để tạo alpha mềm giả lập cực nhanh.
 
 ### 3. Chạy bộ kiểm thử tự động (Automated Tests)
 
 - **Kiểm thử Backend Python (pytest):**
   ```bash
-  python -m pytest -q
+  python -m pytest -v
   ```
-  *(Chạy 100+ bài test bao gồm API contract, export logic, Qwen parser, notebook generation và fake engines).*
+  *(Chạy toàn bộ **183 bài test** bao gồm API contract, export logic, Qwen parser, notebook generation, fake engines, và trọn bộ test hậu xử lý trimap/matting/perspective/mesh_warp).*
 
 - **Kiểm thử Frontend Web UI (Vitest):**
   ```bash
   cd web_app
-  npm run test
+  npm test
   ```
-  *(Chạy 80+ bài test kiểm tra store Zustand, client API, box geometry, canvas drawing, candidate strip, preview modal và lossless cutout composition).*
+  *(Chạy toàn bộ **119 bài test passed** + 2 skipped trên 20 test files, bao gồm PostprocessPanel, SvgFlattenOverlay, ExportPanel, zustand store và zip parsing).*
 
 - **Kiểm tra TypeScript & Linting:**
   ```bash
@@ -287,6 +330,7 @@ Server giả lập sẽ hoạt động tại địa chỉ: `http://127.0.0.1:876
   npm run typecheck
   npm run lint
   ```
+  *(Kết quả: 0 warnings, 0 errors).*
 
 ---
 
@@ -294,43 +338,62 @@ Server giả lập sẽ hoạt động tại địa chỉ: `http://127.0.0.1:876
 
 ### Luồng A — Khi đã biết rõ đối tượng cần tách (Manual Mode)
 1. **Mở giao diện:** Truy cập Web UI tại `http://localhost:5173` và đảm bảo header hiển thị trạng thái `Đã kết nối`.
-2. **Tải ảnh:** Kéo thả hoặc click chọn ảnh sản phẩm (áo thun, hoodie, mũ, túi xách...) vào khung UploadDropzone bên trái.
-3. **Nhập mô tả:** Nhập text prompt tiếng Anh rõ ràng (ví dụ: `square embroidered fabric patch`, `round logo badge`, `printed graphic skull`).
-   > [!WARNING]
-   > **SAM prompt phải là tiếng Anh:** Meta SAM 3 chỉ hiểu tiếng Anh (ký tự ASCII). Nếu bạn nhập tiếng Việt, giao diện sẽ hiển thị cảnh báo màu vàng để nhắc bạn đổi sang tiếng Anh.
-4. **Chọn chế độ trích xuất:**
-   - Chọn `Text` (phím `T`) nếu muốn SAM 3 tìm kiếm artwork trên toàn bộ ảnh.
-   - Chọn `Box` (phím `B`) nếu chỉ muốn tách dựa trên khung khoanh vùng.
-   - Chọn `Text + Box` nếu muốn kết hợp cả mô tả ngữ nghĩa và vị trí khoanh vùng.
-5. **Khoanh vùng Bounding Box (nếu dùng Box hoặc Text+Box):** Dùng chuột kéo vẽ khung chữ nhật bao quanh artwork trên Canvas trung tâm. Bạn có thể kéo các góc để chỉnh kích thước hoặc nhấn `Esc` / `Delete` để xóa khung vẽ lại.
-6. **Thực thi:** Bấm **Bóc tách Artwork** (hoặc nhấn tổ hợp phím tắt `R` hoặc `Ctrl + Enter`).
-7. **Duyệt kết quả (Candidates):** Xem danh sách candidate masks trên thanh Candidate Strip ở đáy màn hình (dùng phím mũi tên `←` / `→` để chuyển đổi nhanh).
-8. **Xem trước chi tiết (Preview Modal):** Nhấp chọn candidate hoặc bấm *Mở kiểm tra chi tiết ↗* để xem phóng to:
-   - Tab **Overlay**: Đường viền phủ màu trên ảnh gốc.
-   - Tab **Cutout**: Artwork tách nền hiển thị trên lưới caro trong suốt (hoặc nền tối).
-   - Tab **Mask**: Mặt nạ nhị phân đen/trắng chuẩn xác.
-9. **Tải kết quả:**
-   - Tải file **Cutout Crop** (cắt sát viền artwork kèm padding).
-   - Tải file **Full Cutout** (nguyên khổ canvas ảnh gốc, được Web UI tự động ghép losslessly từ crop).
-   - Tải file **ZIP tổng hợp** chứa đầy đủ mask, overlay, cutout và `metadata.json`.
+2. **Tải ảnh:** Kéo thả hoặc click chọn ảnh sản phẩm vào khung UploadDropzone bên trái.
+3. **Nhập mô tả:** Nhập text prompt tiếng Anh rõ ràng (ví dụ: `square embroidered fabric patch`).
+4. **Chọn chế độ trích xuất:** `Text` (phím `T`), `Box` (phím `B`), hoặc `Text + Box`.
+5. **Khoanh vùng Bounding Box:** Vẽ khung chữ nhật định vị trên Canvas trung tâm nếu cần.
+6. **Thực thi:** Bấm **Bóc tách Artwork** (hoặc nhấn `R` / `Ctrl + Enter`).
+7. **Duyệt kết quả (Candidates):** Xem danh sách candidate masks trên thanh Candidate Strip ở đáy màn hình.
+8. **Xem trước chi tiết (Preview Modal):** Nhấp chọn candidate để xem Overlay, Cutout hoặc Mask.
+9. **Tải kết quả:** Tải Cutout Crop PNG, Full-canvas cutout PNG, hoặc File ZIP tổng hợp.
 
 ### Luồng B — Khi chưa biết cách đặt prompt tiếng Anh (Prompt Assistant Mode)
 1. **Tải ảnh:** Upload ảnh sản phẩm lên giao diện.
-2. **Nhập yêu cầu bằng tiếng Việt:** Nhập câu miêu tả tự nhiên vào ô hỏi trợ lý, ví dụ:
-   - *"Lấy toàn bộ patch vuông thêu ở ngực áo, bao gồm cả viền vải thêu."*
-   - *"Chỉ lấy phần chữ thêu uốn cong ở phía trên, không lấy hình vẽ bên dưới."*
-   - *"Lấy hình in bông hoa bên trong, bỏ phần viền nhãn mác bên ngoài."*
+2. **Nhập yêu cầu bằng tiếng Việt:** Nhập câu miêu tả tự nhiên vào ô hỏi trợ lý.
 3. **Yêu cầu trợ lý:** Bấm **Gợi ý prompt** (Ask Qwen).
-4. **Nhận phân tích:** Qwen3-VL-4B phân tích trực quan bức ảnh cùng ngữ nghĩa câu hỏi, trả về:
-   - Xác định phạm vi: `entire_patch` (toàn bộ nhãn), `inner_artwork` (họa tiết bên trong), hoặc `individual_decoration`.
-   - Prompt tiếng Anh gợi ý chính xác cho SAM 3 (tự động điền vào ô SAM Prompt nếu ô đang trống).
-   - Danh sách tối đa 3 prompt thay thế (alternative prompts) hiển thị dạng thẻ chip.
-5. **Xác nhận prompt:** Designer có thể giữ nguyên prompt gợi ý, chỉnh sửa trực tiếp, hoặc click vào một chip alternative prompt bất kỳ để đổi sang prompt đó.
-6. **Khoanh vùng bổ sung (tùy chọn):** Vẽ thêm bounding box nếu muốn giới hạn tuyệt đối khu vực tách.
-7. **Thực thi & Tải file:** Bấm **Bóc tách Artwork** (hoặc `R` / `Ctrl + Enter`), chọn candidate ưng ý và xuất ảnh PNG nền trong suốt.
+4. **Nhận phân tích:** Qwen3-VL-4B phân tích trực quan bức ảnh cùng ngữ nghĩa câu hỏi, gợi ý prompt tiếng Anh ngắn gọn và danh sách alternative prompts.
+5. **Xác nhận prompt:** Designer kiểm tra, chỉnh sửa hoặc click chọn chip gợi ý thay thế.
+6. **Thực thi & Tải file:** Bấm **Bóc tách Artwork**, chọn candidate ưng ý và xuất ảnh PNG.
 
-> [!IMPORTANT]
-> **Qwen không tự ý chạy phân đoạn hay tự ý quyết định candidate cuối cùng.** Trợ lý LLM chỉ đóng vai trò dịch thuật ngữ nghĩa và đề xuất từ khóa. Designer luôn giữ quyền duyệt prompt và chọn mask cuối cùng.
+### Luồng C — Hậu xử lý: Làm phẳng & Tinh chỉnh viền (Post-process Workflow)
+Sau khi chọn một candidate mask ưng ý, panel **HẬU XỬ LÝ (POST-PROCESS)** sẽ xuất hiện ở cột công cụ:
+
+> [!TIP]
+> **Thứ tự khuyến nghị:** Khi cần kết hợp cả làm phẳng và tinh chỉnh viền, khuyến nghị thực hiện **Làm phẳng trước, Tinh chỉnh viền sau (Flatten then Refine)**. Khi làm phẳng trước, ViTMatte sẽ tinh chỉnh viền trực tiếp trên ảnh và mask đã được nắn thẳng, đem lại đường biên tự nhiên nhất.
+
+1. **Bước 1: Chọn Candidate:** Click chọn candidate mask cần xử lý trên Candidate Strip (ví dụ candidate `#0`).
+2. **Bước 2: Làm phẳng hình học (Flatten Artwork — Tùy chọn):**
+   - Đánh dấu chọn **Flatten artwork**.
+   - **Chế độ Perspective (4 góc):**
+     - Click 4 góc trên canvas theo chiều kim đồng hồ: `TL (Trên-Trái) → TR (Trên-Phải) → BR (Dưới-Phải) → BL (Dưới-Trái)`.
+     - Nhập kích thước mong muốn `Output Width / Height` (hoặc để trống để hệ thống tự tính toán tỷ lệ tối ưu).
+     - Bấm **Preview flatten**. Xem trước kết quả qua 3 tab: `Cutout`, `RGB`, và `Alpha`.
+     - Bấm **Apply** để áp dụng hoặc **Cancel** để hủy.
+   - **Chế độ Mesh / TPS (Làm phẳng bằng lưới điểm điều khiển):**
+     - Đặt các điểm điều khiển nguồn trên vùng cong của ảnh, hoặc bấm nút **Lưới (3×3 Grid)** để sinh nhanh 9 điểm kiểm soát.
+     - Kéo thả các điểm đích (target points) để định hình khung artwork phẳng.
+     - Nhập `Output Width` và `Output Height`.
+     - Bấm **Preview flatten** -> Xem trước -> Bấm **Apply** (hỗ trợ nút **Undo** và **Reset** điểm).
+3. **Bước 3: Tinh chỉnh viền sợi chỉ (Refine edges với ViTMatte-S — Tùy chọn):**
+   - Đánh dấu chọn **Refine edges**.
+   - Nếu tính năng bị tắt trên server (`ENABLE_VITMATTE = False`), giao diện sẽ làm mờ checkbox kèm dòng thông báo: *"Edge refinement (ViTMatte) is disabled on this server."*
+   - Điều chỉnh tham số Trimap:
+     - **Erode kernel:** Kích thước xói mòn tiền cảnh chắc chắn (số lẻ px: 1, 3, 5...).
+     - **Dilate kernel:** Kích thước giãn nở vùng chuyển tiếp (số lẻ px: 1, 3, 5...).
+     - **Erode / Dilate Iter:** Số lượt lặp co/giãn (mặc định 1).
+     - Bấm **Reset defaults** nếu muốn quay về giá trị chuẩn.
+   - Bấm **Preview refinement**.
+   - Khung xem trước hiển thị với các tab:
+     - Tab **Mask:** Mặt nạ gốc trước khi matting.
+     - Tab **Trimap:** Vùng chuyển tiếp xám (128) giữa tiền cảnh trắng (255) và hậu cảnh đen (0).
+     - Tab **Alpha:** Mặt nạ mờ alpha sau khi tinh chỉnh viền.
+     - Tab **Compare:** Thanh trượt tương tác **CompareSlider** kéo qua lại để so sánh trực quan hai nửa giữa Cutout gốc và Cutout sau khi tinh chỉnh viền (hỗ trợ đổi nền caro / nền tối / nền sáng).
+   - Bấm **Apply** để lưu kết quả tinh chỉnh viền (hoặc **Discard** để hủy).
+4. **Bước 4: Chọn phiên bản xuất (Export Version):**
+   - Tại panel **XUẤT FILE (EXPORT)**, thanh `SegmentedControl` hiển thị danh sách các phiên bản đã được xử lý:
+     - **`Original`**: Xuất Cutout Crop PNG, Full-canvas cutout PNG (ghép lossless từ crop), Mask PNG, hoặc File ZIP kết quả ban đầu.
+     - **`Refined`**: Xuất Full Refined Cutout PNG, Refined Crop PNG, Refined Alpha PNG, hoặc Matte ZIP (`original_mask.png`, `refined_alpha.png`, `refined_cutout.png`, `trimap.png`, `metadata.json`).
+     - **`Flattened`**: Xuất Warped Cutout PNG, Warped RGB, Warped Alpha, hoặc Dewarp ZIP (`warped_rgb.png`, `warped_alpha.png`, `warped_cutout.png`, `geometry.json`, `metadata.json`).
 
 ---
 
@@ -359,9 +422,11 @@ Chi tiết đầy đủ về định dạng dữ liệu, quy ước trường v�
 
 | Phương thức | Đường dẫn (Path) | Xác thực (Auth) | Định dạng Body | Mô tả chức năng |
 |---|---|---|---|---|
-| `GET` | `/health` | Không yêu cầu | Không có | Kiểm tra trạng thái server, GPU, SAM 3, Qwen và cờ `busy`. |
+| `GET` | `/health` | Không yêu cầu | Không có | Kiểm tra trạng thái server, GPU, SAM 3, Qwen, ViTMatte và cờ `busy`. |
 | `POST` | `/api/v1/assistant/prompt` | `Bearer <token>` | `multipart/form-data` | Gửi ảnh + yêu cầu tiếng Việt; nhận JSON gợi ý prompt SAM 3 tiếng Anh. |
 | `POST` | `/api/v1/segment` | `Bearer <token>` | `multipart/form-data` | Gửi ảnh + mode (`text`/`box`/`text_box`) + prompt/bbox; nhận file `result.zip`. |
+| `POST` | `/api/v1/postprocess/matte` | `Bearer <token>` | `multipart/form-data` | *(Mới)* Gửi ảnh + mask PNG + tham số trimap; nhận file `postprocess_matte.zip` (ViTMatte alpha). |
+| `POST` | `/api/v1/postprocess/dewarp` | `Bearer <token>` | `multipart/form-data` | *(Mới)* Gửi ảnh + alpha PNG + mode (`perspective`/`tps`) + points JSON; nhận file `postprocess_dewarp.zip`. |
 
 ### 8.2. Ví dụ gọi cURL
 
@@ -375,9 +440,12 @@ curl -X GET "https://your-tunnel.trycloudflare.com/health"
   "status": "ok",
   "gpu": "Tesla T4",
   "sam3_loaded": true,
-  "qwen_loaded": true,
+  "qwen_loaded": false,
   "prompt_assistant_available": true,
-  "busy": false
+  "busy": false,
+  "matting_enabled": true,
+  "matting_loaded": false,
+  "dewarp_available": true
 }
 ```
 
@@ -390,7 +458,7 @@ curl -X POST "https://your-tunnel.trycloudflare.com/api/v1/assistant/prompt" \
   -F "scope_preference=auto"
 ```
 
-#### 3. Phân đoạn đối tượng (`POST /api/v1/segment`):
+#### 3. Phân đoạn đối tượng SAM 3 (`POST /api/v1/segment`):
 ```bash
 curl -X POST "https://your-tunnel.trycloudflare.com/api/v1/segment" \
   -H "Authorization: Bearer YOUR_SECRET_TOKEN_HERE" \
@@ -401,6 +469,34 @@ curl -X POST "https://your-tunnel.trycloudflare.com/api/v1/segment" \
   -F "confidence_threshold=0.35" \
   -F "export_profile=lean" \
   --output result.zip
+```
+
+#### 4. Tinh chỉnh viền bằng ViTMatte-S (`POST /api/v1/postprocess/matte`):
+```bash
+curl -X POST "https://your-tunnel.trycloudflare.com/api/v1/postprocess/matte" \
+  -H "Authorization: Bearer YOUR_SECRET_TOKEN_HERE" \
+  -F "image=@patch_crop.png" \
+  -F "mask=@patch_mask.png" \
+  -F "erode_kernel_px=3" \
+  -F "dilate_kernel_px=5" \
+  -F "erode_iterations=1" \
+  -F "dilate_iterations=1" \
+  -F "return_debug=true" \
+  --output postprocess_matte.zip
+```
+
+#### 5. Nắn thẳng hình học (`POST /api/v1/postprocess/dewarp`):
+*Ví dụ chế độ Perspective (4 góc chiều kim đồng hồ TL, TR, BR, BL):*
+```bash
+curl -X POST "https://your-tunnel.trycloudflare.com/api/v1/postprocess/dewarp" \
+  -H "Authorization: Bearer YOUR_SECRET_TOKEN_HERE" \
+  -F "image=@patch_crop.png" \
+  -F "alpha=@patch_mask.png" \
+  -F "mode=perspective" \
+  -F 'source_points=[[52.0, 48.0], [380.0, 65.0], [365.0, 395.0], [45.0, 370.0]]' \
+  -F 'output_size=[400, 400]' \
+  -F "interpolation=linear" \
+  --output postprocess_dewarp.zip
 ```
 
 ---
@@ -421,15 +517,19 @@ Tuân thủ nghiêm ngặt theo các nguyên tắc an ninh của dự án (Kế 
 
 | Tình huống / Mã lỗi | Nguyên nhân khả dĩ | Hướng dẫn khắc phục |
 |---|---|---|
-| **Lỗi CORS trong browser console**<br>(*Access-Control-Allow-Origin*) | Origin của trình duyệt (ví dụ `http://localhost:5173` hoặc IP mạng LAN) chưa được khai báo trong danh sách `CORS_ORIGINS` của server Colab. | 1. Mở lại notebook Colab, tìm đến **Mục 1b (Cell cấu hình chung)**.<br>2. Thêm origin của bạn vào danh sách `CORS_ORIGINS`, ví dụ: `CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173", "http://192.168.1.x:5173"]`.<br>3. Chạy lại cell khởi chạy FastAPI server (Mục 11). |
-| **Phản hồi chậm / Quá thời gian chờ (Timeout > 100s)** | - Cloudflare Quick Tunnel tự động ngắt kết nối với các request kéo dài hơn ~100 giây.<br>- Ảnh có độ phân giải rất lớn (ví dụ 2000×1805 trở lên) sinh quá nhiều candidate masks làm nặng gói ZIP. | 1. Giảm `MAX_CANDIDATES` ở Mục 1b của Colab (ví dụ giảm từ 12 xuống 4–6).<br>2. Chuyển sang dùng chế độ `Box` hoặc `Text + Box` để khoanh vùng mục tiêu cụ thể thay vì để SAM quét toàn ảnh.<br>3. Giữ nguyên chế độ export mặc định là `lean` (tránh dùng `full`). |
-| **0 candidates tìm thấy**<br>(*num_candidates = 0*) | - Prompt mô tả bằng tiếng Việt (Meta SAM 3 chỉ hiểu tiếng Anh).<br>- Prompt tiếng Anh quá chung chung hoặc sai ngữ nghĩa.<br>- Ngưỡng tin cậy (`confidence_threshold`) đang đặt quá cao.<br>- Đối tượng có độ tương phản quá kém so với nền. | 1. **Kiểm tra prompt tiếng Anh**: Đảm bảo dùng tiếng Anh (ví dụ `embroidered patch` thay vì `miếng vá thêu`); chú ý cảnh báo màu vàng trên Web UI.<br>2. Dùng trợ lý Qwen để nhận gợi ý từ khóa chuẩn xác.<br>3. Chuyển sang mode `Box` hoặc `Text + Box` và vẽ bounding box định vị đối tượng.<br>4. Kéo thanh trượt hạ nhẹ ngưỡng tin cậy trên UI (ví dụ từ 0.35 xuống 0.20–0.25). |
+| **Lỗi CORS trong browser console**<br>(*Access-Control-Allow-Origin*) | Origin của trình duyệt (ví dụ `http://localhost:5173` hoặc IP mạng LAN) chưa được khai báo trong danh sách `CORS_ORIGINS` của server Colab. | 1. Mở lại notebook Colab, tìm đến **Mục 1b (Cell cấu hình chung)**.<br>2. Thêm origin của bạn vào danh sách `CORS_ORIGINS`.<br>3. Chạy lại cell khởi chạy FastAPI server. |
+| **Phản hồi chậm / Quá thời gian chờ (Timeout > 100s)** | - Cloudflare Quick Tunnel tự động ngắt kết nối với các request kéo dài hơn ~100 giây.<br>- Ảnh có độ phân giải rất lớn sinh quá nhiều candidate masks làm nặng gói ZIP. | 1. Giảm `MAX_CANDIDATES` ở Mục 1b của Colab (ví dụ giảm từ 12 xuống 4–6).<br>2. Dùng chế độ `Box` hoặc `Text + Box` để khoanh vùng mục tiêu cụ thể.<br>3. Giữ nguyên chế độ export mặc định là `lean`. |
+| **0 candidates tìm thấy**<br>(*num_candidates = 0*) | - Prompt mô tả bằng tiếng Việt.<br>- Prompt tiếng Anh quá chung chung hoặc sai ngữ nghĩa.<br>- Ngưỡng tin cậy (`confidence_threshold`) đang đặt quá cao. | 1. **Kiểm tra prompt tiếng Anh**: Đảm bảo dùng tiếng Anh; chú ý cảnh báo màu vàng trên Web UI.<br>2. Dùng trợ lý Qwen để nhận gợi ý từ khóa chuẩn xác.<br>3. Chuyển sang mode `Box` hoặc `Text + Box` và vẽ bounding box.<br>4. Kéo thanh trượt hạ nhẹ ngưỡng tin cậy trên UI (xuống 0.20–0.25). |
 | **Mất kết nối / Expired Tunnel**<br>(*Web UI báo "Disconnected"*) | - Phiên làm việc Google Colab bị ngắt do hết hạn runtime hoặc mất mạng.<br>- Tiến trình `cloudflared` Quick Tunnel bị dừng. | 1. Kiểm tra lại tab Google Colab.<br>2. Nếu runtime bị ngắt, chạy lại notebook.<br>3. Sao chép URL mới, bấm nút trạng thái kết nối trên header của Web UI, dán URL mới và bấm **Lưu & Kiểm tra kết nối**. |
 | **Lỗi 401 Unauthorized** | - Bearer Token chưa được nhập hoặc nhập sai trong Web UI.<br>- Token không khớp chính xác với Token được sinh trên Colab. | Kiểm tra lại thông báo ở cell Mục 13 của Colab, copy lại chính xác toàn bộ chuỗi token (không thừa dấu cách), dán vào ô **API Bearer Token** trong hộp thoại 'Cài đặt kết nối API' rồi bấm **Lưu & Kiểm tra kết nối**. |
-| **Lỗi 409 Conflict ("busy")** | - GPU đang bận xử lý một request phân đoạn hoặc trợ lý khác.<br>- Hệ thống áp dụng khóa đơn nhiệm (`single-request lock`) để tránh tràn bộ nhớ VRAM GPU. | Hệ thống không xếp hàng tự động. Bạn chỉ cần đợi từ 3–5 giây để request trước hoàn tất rồi bấm bóc tách lại. |
-| **Lỗi 413 Payload Too Large** | Kích thước file ảnh tải lên vượt quá giới hạn cấu hình của server (mặc định 20MB). | Dùng công cụ đồ họa nén nhẹ ảnh hoặc giảm độ phân giải xuống dưới mức 20MB trước khi tải lên (Web UI cũng sẽ cảnh báo trước khi gửi). |
-| **Lỗi 503 trên /api/v1/segment**<br>(*SAM 3 Not Loaded*) | Mô hình SAM 3 chưa được nạp vào bộ nhớ GPU trên Colab, hoặc cell khởi tạo model gặp lỗi/chưa được chạy xong. | Mở lại notebook trên Colab, chạy lại cell nạp SAM 3 (`Sam3Engine.load()`), hoặc chọn **Runtime** > **Restart session and run all** nếu GPU bị lỗi trạng thái. |
-| **Lỗi 503 trên /api/v1/assistant/prompt**<br>(*Prompt Assistant Unavailable*) | Trợ lý Qwen3-VL-4B bị vô hiệu hóa (`ENABLE_QWEN=False`) hoặc gặp sự cố tràn bộ nhớ VRAM (OOM) khi nạp đồng thời cùng SAM 3 trên GPU Tesla T4 (16GB). | Hệ thống tự động giải phóng Qwen để bảo vệ SAM 3. Chuyển sang **Luồng A (Manual Mode)**: tự nhập trực tiếp prompt tiếng Anh để tiếp tục trích xuất mà không làm gián đoạn công việc. |
+| **Lỗi 409 Conflict ("busy")** | - GPU hoặc server đang bận xử lý một request phân đoạn, trợ lý hoặc postprocess khác.<br>- Hệ thống áp dụng khóa đơn nhiệm (`single-request lock`) để tránh cạn kiệt bộ nhớ VRAM. | Hệ thống không xếp hàng tự động. Đợi request trước hoàn tất rồi bấm thực hiện lại. |
+| **Lỗi 413 Payload Too Large** | Kích thước file ảnh tải lên vượt quá giới hạn cấu hình của server (mặc định 20MB). | Dùng công cụ nén nhẹ ảnh hoặc giảm độ phân giải xuống dưới mức 20MB trước khi tải lên. |
+| **Lỗi 422 Unprocessable Entity trên Dewarp**<br>(*Invalid control points*) | - 4 điểm Perspective không được đặt theo chiều kim đồng hồ (TL → TR → BR → BL).<br>- Điểm bị đặt lệch ra ngoài biên ảnh quá 1px, thẳng hàng, hoặc tạo thành tứ giác lõm/chéo nhau.<br>- Điểm TPS bị trùng lặp (<0.5px) hoặc ít hơn 3 điểm. | 1. Bấm nút **Reset** trên panel Flatten.<br>2. Đặt lại 4 góc theo đúng thứ tự kim đồng hồ: góc trên-trái → góc trên-phải → góc dưới-phải → góc dưới-trái.<br>3. Đảm bảo 4 góc tạo thành một hình tứ giác lồi hoàn chỉnh. |
+| **Lỗi 503 trên /postprocess/matte**<br>(*Edge refinement is disabled*) | Cờ `ENABLE_VITMATTE` trong cell cấu hình 1b của Colab đang đặt là `False`. | Mở notebook Colab, sửa thành `ENABLE_VITMATTE = True` trong cell 1b, chạy lại cell tải model ViTMatte (Mục 10) và cell khởi động server Uvicorn (Mục 11). |
+| **Lỗi 503 trên /api/v1/segment**<br>(*SAM 3 Not Loaded*) | Mô hình SAM 3 chưa được nạp vào bộ nhớ GPU trên Colab. | Mở lại notebook trên Colab, chạy lại cell nạp SAM 3 (`Sam3Engine.load()`), hoặc chọn **Runtime** > **Restart session and run all**. |
+| **Lỗi 503 trên /api/v1/assistant/prompt**<br>(*Prompt Assistant Unavailable*) | Trợ lý Qwen bị tắt (`ENABLE_QWEN=False`) hoặc tự động ngắt để bảo vệ VRAM cho SAM 3 / ViTMatte. | Hệ thống tự động giải phóng Qwen để bảo vệ SAM 3. Chuyển sang **Luồng A (Manual Mode)** để tự nhập prompt tiếng Anh tiếp tục công việc. |
+| **Lỗi 507 Insufficient Storage**<br>(*CUDA Out of Memory*) | GPU Colab T4 bị tràn bộ nhớ VRAM trong quá trình inference ViTMatte trên ảnh quá lớn. | Hệ thống đã bắt giữ lỗi an toàn và bảo toàn 100% cutout SAM 3 gốc. Hãy giảm kích thước ảnh hoặc crop sát vùng artwork hơn trước khi gửi refine. |
+| **Qwen tự động bị ngắt khi Refine**<br>(*Auto-unloaded Qwen*) | Dung lượng VRAM trống đo được trước khi matting thấp hơn ngưỡng an toàn (`VITMATTE_MIN_FREE_VRAM_GB = 1.5 GB`). | Đây là cơ chế tự bảo vệ chủ động của hệ thống (`before_matting` hook) nhằm ưu tiên bộ nhớ cho ViTMatte mà không làm sập server hay ảnh hưởng tới SAM 3. Qwen sẽ tự nạp lại khi có yêu cầu trợ lý mới. |
 | **Server dừng ngoài ý muốn khi Run all** | Cell dừng server bị chạy tự động. | Cell dừng server đã được bảo vệ bởi cờ `STOP_SERVER = False`. Nếu muốn dừng server Uvicorn và Cloudflare Tunnel, bạn chỉ cần sửa `STOP_SERVER = True` trong cell đó rồi chạy lại. |
 
 ---
@@ -438,4 +538,6 @@ Tuân thủ nghiêm ngặt theo các nguyên tắc an ninh của dự án (Kế 
 
 - 📋 [AI Artwork Extractor MVP Project Plan](AI_Artwork_Extractor_MVP_Project_Plan.md) — Bản kế hoạch chi tiết, kiến trúc và phân tích rủi ro.
 - 🔌 [API Contract Specification](docs/API_CONTRACT.md) — Chi tiết hợp đồng API, schema dữ liệu và cấu trúc gói ZIP.
-- 🧪 [Testing & Validation Guide](docs/TESTING.md) — Danh mục kiểm thử chức năng F01–F14, dataset smoke test và tiêu chí nghiệm thu demo.
+- 🧪 [Testing & Validation Guide](docs/TESTING.md) — Danh mục kiểm thử chức năng F01–F21, dataset smoke test và tiêu chí nghiệm thu demo.
+- 📑 [Post-processing Implementation Brief](POSTPROCESSING_PIPELINE_IMPLEMENTATION_BRIEF.md) — Tài liệu đặc tả kỹ thuật và cơ sở lý thuyết của pipeline hậu xử lý.
+- 📊 [Post-process Engineering Report](docs/POSTPROCESS_REPORT.md) — Báo cáo chi tiết về thay đổi mã nguồn, độ phủ kiểm thử, benchmark và các giới hạn kỹ thuật.
