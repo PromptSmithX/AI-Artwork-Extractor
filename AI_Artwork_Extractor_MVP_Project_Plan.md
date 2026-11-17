@@ -98,14 +98,28 @@ Sơ đồ tổng thể:
 - Tự động chọn candidate thay designer.
 - Brush / eraser chỉnh mask từng pixel.
 - Positive / negative point refinement.
-- Perspective correction / mesh dewarping.
-- AI generative reconstruction hoặc vẽ lại artwork.
+- AI generative reconstruction hoặc vẽ lại artwork (không dùng diffusion redraw / inpainting).
 - PSD nhiều layer, Photoshop UXP.
 - POD template placement, DPI automation.
 - Database, user login, phân quyền nhiều nhân viên.
 - Queue/job scheduler và xử lý nhiều người cùng lúc.
+- Tự động dewarp 3D hoặc auto-mesh không cần sự tương tác của designer (công cụ `doc-dewarping` theo mô hình mặt trụ cổ điển đã được chủ động bỏ qua vì không phù hợp với nếp vải mềm, nhãn thêu và bề mặt cong phức tạp).
 
-**MVP không làm phẳng artwork.** Mục tiêu trước mắt là lấy đúng vùng artwork từ ảnh gốc và xuất PNG trung thực với ảnh đầu vào.
+### 2.3. Tính năng Hậu xử lý (Post-processing) — Đã triển khai (Opt-in)
+
+Sau khi designer chọn một candidate mask từ SAM 3, hệ thống cung cấp lớp xử lý sau (Post-process layer) hoàn toàn **tùy chọn (opt-in)** và **mặc định TẮT (default OFF)**:
+1. **Làm phẳng hình học (Flatten Artwork):**
+   - **4-point Perspective Transform:** Nắn thẳng phối cảnh cho các nhãn/patch phẳng bị chụp nghiêng bằng ma trận Homography (OpenCV `warpPerspective`). Designer click chọn 4 góc theo chiều kim đồng hồ (TL → TR → BR → BL).
+   - **Mesh / TPS (Thin Plate Spline) Warp:** Làm phẳng họa tiết, logo và chữ cong trên mũ lưỡi trai, balo, giày bằng phép biến đổi TPS 2D có điều khiển (SciPy `RBFInterpolator` và `cv2.remap` chia chunk). Designer đặt các điểm kiểm soát nguồn/đích hoặc khởi tạo nhanh bằng lưới 3×3 Grid.
+2. **Tinh chỉnh đường biên (Edge Refinement với ViTMatte-S):**
+   - Tự động sinh pseudo-trimap 3 mức `{0, 128, 255}` từ mask nhị phân SAM 3 thông qua phép co (erode) và giãn (dilate) hình thái học.
+   - Ước lượng độ mờ biên alpha mềm bằng mô hình siêu nhẹ `ViTMatte-S` (`hustvl/vitmatte-small-composition-1k`), bảo toàn sợi chỉ thêu và viền tua rua.
+   - Cơ chế bảo vệ VRAM thông minh: `before_matting` hook tự động giải phóng Qwen nếu dung lượng VRAM trống < 1.5 GB; tự động bắt lỗi CUDA OOM và trả về HTTP 507 mà không làm gián đoạn hệ thống.
+3. **Bảo toàn kết quả & Quản lý phiên bản xuất (Versioned Export):**
+   - Kết quả gốc **Original SAM Cutout** luôn luôn được giữ lại nguyên vẹn và không bao giờ bị ghi đè.
+   - Designer có thể so sánh trực tiếp trước/sau và chủ động lựa chọn phiên bản xuất: `Original`, `Refined`, hoặc `Flattened`.
+   - Thứ tự khuyến nghị khi kết hợp cả hai: **Làm phẳng trước, Tinh chỉnh viền sau (Flatten then Refine)**.
+   - Pixel RGB luôn được bảo toàn 100% từ ảnh đầu vào (hoặc ảnh sau khi warp hình học), không qua bất kỳ mô hình sinh hình ảnh (generative) nào.
 
 ---
 
@@ -783,7 +797,7 @@ Tập trung vào một màn hình duy nhất: upload, prompt, canvas box, candid
 
 ### Bước 5 — Chốt các cải tiến tiếp theo
 
-Chỉ sau khi demo mới quyết định thêm brush/eraser, multi-artwork, matting, crop-based inference, PSD hay Photoshop integration.
+Hệ thống đã hoàn thiện tích hợp module hậu xử lý (Edge Refinement ViTMatte-S, 4-point Perspective, TPS Mesh Warp theo hình thức opt-in; công cụ doc-dewarping đã được chủ động bỏ qua do không phù hợp nếp vải). Các cải tiến tiếp theo sau demo có thể cân nhắc: brush/eraser tinh chỉnh thủ công từng pixel, tách multi-artwork tự động hàng loạt, xuất file PSD nhiều layer hay tiện ích tích hợp sâu với Photoshop UXP.
 
 ---
 
