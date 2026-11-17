@@ -53,8 +53,11 @@ def test_notebook_is_valid_json_and_nbformat_4(notebook_data: Dict[str, Any]) ->
 
 
 def test_notebook_contains_all_server_reference_files(notebook_data: Dict[str, Any]) -> None:
-    """Verify there is a %%writefile cell for every file in server_reference/*.py."""
-    source_py_files = sorted(SERVER_REF_DIR.glob("*.py"))
+    """Verify there is a %%writefile cell for every file in server_reference/**/*.py."""
+    source_py_files = sorted(
+        [p for p in SERVER_REF_DIR.rglob("*.py") if "__pycache__" not in p.parts],
+        key=lambda p: p.relative_to(SERVER_REF_DIR).as_posix(),
+    )
     assert len(source_py_files) > 0, "No Python files found in server_reference/"
 
     # Map target path -> cell source lines
@@ -70,8 +73,15 @@ def test_notebook_contains_all_server_reference_files(notebook_data: Dict[str, A
             dest_path = match.group(1)
             writefile_cells[dest_path] = source_text
 
+    # Ensure postprocess files exist in expectations
+    expected_postprocess_init = "/content/server_reference/postprocess/__init__.py"
+    expected_matting = "/content/server_reference/postprocess/matting_engine.py"
+    assert any(expected_postprocess_init == f"/content/server_reference/{p.relative_to(SERVER_REF_DIR).as_posix()}" for p in source_py_files)
+    assert any(expected_matting == f"/content/server_reference/{p.relative_to(SERVER_REF_DIR).as_posix()}" for p in source_py_files)
+
     for py_file in source_py_files:
-        expected_dest = f"/content/server_reference/{py_file.name}"
+        rel_posix = py_file.relative_to(SERVER_REF_DIR).as_posix()
+        expected_dest = f"/content/server_reference/{rel_posix}"
         assert expected_dest in writefile_cells, (
             f"Missing %%writefile cell for {expected_dest}. Found: {list(writefile_cells.keys())}"
         )
@@ -79,7 +89,10 @@ def test_notebook_contains_all_server_reference_files(notebook_data: Dict[str, A
 
 def test_embedded_content_matches_source_files(notebook_data: Dict[str, Any]) -> None:
     """Verify embedded content in %%writefile cells equals actual source files on disk."""
-    source_py_files = sorted(SERVER_REF_DIR.glob("*.py"))
+    source_py_files = sorted(
+        [p for p in SERVER_REF_DIR.rglob("*.py") if "__pycache__" not in p.parts],
+        key=lambda p: p.relative_to(SERVER_REF_DIR).as_posix(),
+    )
 
     # Extract all writefile cells
     writefile_cells: Dict[str, str] = {}
@@ -100,7 +113,8 @@ def test_embedded_content_matches_source_files(notebook_data: Dict[str, Any]) ->
             writefile_cells[dest_path] = content
 
     for py_file in source_py_files:
-        dest_path = f"/content/server_reference/{py_file.name}"
+        rel_posix = py_file.relative_to(SERVER_REF_DIR).as_posix()
+        dest_path = f"/content/server_reference/{rel_posix}"
         assert dest_path in writefile_cells, f"Missing %%writefile cell for {dest_path}"
 
         expected_content = py_file.read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -197,6 +211,11 @@ def test_single_config_cell_and_no_reassignments(notebook_data: Dict[str, Any]) 
         "OVERLAY_MAX_SIDE",
         "CORS_ORIGINS",
         "SAM_DEVICE",
+        "ENABLE_VITMATTE",
+        "VITMATTE_MODEL_ID",
+        "VITMATTE_MAX_SIDE",
+        "VITMATTE_MIN_FREE_VRAM_GB",
+        "MAX_POSTPROCESS_SIDE",
     ]
 
     for var in config_vars:
@@ -241,6 +260,12 @@ def test_server_main_helpers_delegation(notebook_data: Dict[str, Any]) -> None:
     # 4. stop_server_and_tunnel helper called in shutdown cell and restart cell
     assert "server_main.stop_server_and_tunnel(" in all_user_code
     assert "thread=globals().get(\"server_thread\")" in all_user_code
+    # 5. build_matting_engine helper called in ViTMatte cell
+    assert "server_main.build_matting_engine(" in all_user_code
+    # 6. prefetch_matting_weights helper called in ViTMatte cell
+    assert "server_main.prefetch_matting_weights(" in all_user_code
+    # 7. make_before_matting_hook helper called in ViTMatte cell
+    assert "server_main.make_before_matting_hook(" in all_user_code
 
 
 def test_torch_version_check_around_install(notebook_data: Dict[str, Any]) -> None:
@@ -389,4 +414,134 @@ def test_final_server_status_cell(notebook_data: Dict[str, Any]) -> None:
     assert "tunnel_url" in last_code_cell
     assert "/health" in last_code_cell
     assert "API_TOKEN" not in last_code_cell
+
+
+def test_vitmatte_model_id_matches_matting_engine(notebook_data: Dict[str, Any]) -> None:
+    """Verify VITMATTE_MODEL_ID in notebook config equals MattingEngine constant."""
+    from server_reference.postprocess.matting_engine import VITMATTE_MODEL_ID
+
+    code_cells = [c for c in notebook_data["cells"] if c.get("cell_type") == "code"]
+    config_text = "".join(code_cells[1].get("source", []))
+    assert f'VITMATTE_MODEL_ID = "{VITMATTE_MODEL_ID}"' in config_text
+
+
+def test_config_cell_default_values(notebook_data: Dict[str, Any]) -> None:
+    """Verify default values of all new config variables in config cell."""
+    code_cells = [c for c in notebook_data["cells"] if c.get("cell_type") == "code"]
+    config_text = "".join(code_cells[1].get("source", []))
+    assert "ENABLE_VITMATTE = False" in config_text
+    assert 'VITMATTE_MODEL_ID = "hustvl/vitmatte-small-composition-1k"' in config_text
+    assert "VITMATTE_MAX_SIDE = 1536" in config_text
+    assert "VITMATTE_MIN_FREE_VRAM_GB = 1.5" in config_text
+    assert "MAX_POSTPROCESS_SIDE = 4096" in config_text
+
+
+def test_uvicorn_cell_includes_postprocess_kwargs(notebook_data: Dict[str, Any]) -> None:
+    """Verify create_app call in Uvicorn cell passes matting and postprocess kwargs."""
+    code_cells = [c for c in notebook_data["cells"] if c.get("cell_type") == "code"]
+    uvicorn_cell = None
+    for c in code_cells:
+        text = "".join(c.get("source", []))
+        if "server_main.start_uvicorn" in text:
+            uvicorn_cell = text
+            break
+    assert uvicorn_cell is not None, "Uvicorn startup cell not found"
+    assert 'matting_engine=globals().get("matting_engine")' in uvicorn_cell
+    assert 'enable_matting=globals().get("ENABLE_VITMATTE", False)' in uvicorn_cell
+    assert 'before_matting=globals().get("before_matting")' in uvicorn_cell
+    assert 'max_postprocess_side=globals().get("MAX_POSTPROCESS_SIDE", 4096)' in uvicorn_cell
+
+
+def test_vitmatte_section_present_and_guarded(notebook_data: Dict[str, Any]) -> None:
+    """Verify ViTMatte section exists, is guarded by ENABLE_VITMATTE, and initializes engine lazily."""
+    vitmatte_code = None
+    for c in notebook_data["cells"]:
+        if c.get("cell_type") == "code":
+            text = "".join(c.get("source", []))
+            if text.lstrip().startswith("%%writefile"):
+                continue
+            if "VitMatteForImageMatting" in text:
+                vitmatte_code = text
+                break
+    assert vitmatte_code is not None, "ViTMatte code cell not found"
+    assert "if ENABLE_VITMATTE:" in vitmatte_code
+    assert "server_main.prefetch_matting_weights(VITMATTE_MODEL_ID)" in vitmatte_code
+    assert "server_main.build_matting_engine(" in vitmatte_code
+    assert "server_main.make_before_matting_hook(" in vitmatte_code
+    assert "matting_engine = None" in vitmatte_code
+    assert "before_matting = None" in vitmatte_code
+
+
+def test_postprocess_smoke_test_present(notebook_data: Dict[str, Any]) -> None:
+    """Verify smoke test cell tests dewarp unconditionally and matte guarded by ENABLE_VITMATTE."""
+    smoke_code = None
+    for c in notebook_data["cells"]:
+        if c.get("cell_type") == "code":
+            text = "".join(c.get("source", []))
+            if text.lstrip().startswith("%%writefile"):
+                continue
+            if "/api/v1/postprocess/dewarp" in text:
+                smoke_code = text
+                break
+    assert smoke_code is not None, "Postprocess smoke test cell not found"
+    assert "/api/v1/postprocess/dewarp" in smoke_code
+    assert "/api/v1/postprocess/matte" in smoke_code
+    assert "ENABLE_VITMATTE" in smoke_code
+    # Token must NEVER be printed
+    for line in smoke_code.splitlines():
+        if line.strip().startswith("print("):
+            assert "API_TOKEN" not in line
+
+
+def test_embedded_package_importable_in_temp_dir(notebook_data: Dict[str, Any]) -> None:
+    """Simulate writing all %%writefile cells to a temp dir and verify server_reference.api imports without torch."""
+    import sys
+    import tempfile
+
+    pattern = re.compile(r"^%%writefile\s+/content/(\S+)")
+
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+        tmp_path = Path(tmp_dir_str)
+        written_files: list[Path] = []
+
+        for cell in notebook_data["cells"]:
+            if cell.get("cell_type") != "code":
+                continue
+            lines = cell.get("source", [])
+            if not lines:
+                continue
+            match = pattern.match(lines[0].strip())
+            if match:
+                rel_dest = match.group(1)
+                target_path = tmp_path / rel_dest
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                content = "".join(lines[1:])
+                target_path.write_text(content, encoding="utf-8")
+                written_files.append(target_path)
+
+        # Verify postprocess/__init__.py and other submodules were written
+        assert (tmp_path / "server_reference" / "postprocess" / "__init__.py").is_file()
+        assert (tmp_path / "server_reference" / "postprocess" / "matting_engine.py").is_file()
+        assert (tmp_path / "server_reference" / "api.py").is_file()
+
+        # Clear sys.modules of any cached server_reference modules
+        saved_modules = {
+            k: v for k, v in sys.modules.items()
+            if k == "server_reference" or k.startswith("server_reference.")
+        }
+        for k in list(saved_modules.keys()):
+            del sys.modules[k]
+
+        sys.path.insert(0, str(tmp_path))
+        try:
+            import server_reference.api as api_mod
+            assert callable(api_mod.create_app)
+        finally:
+            if str(tmp_path) in sys.path:
+                sys.path.remove(str(tmp_path))
+            for k in list(sys.modules.keys()):
+                if k == "server_reference" or k.startswith("server_reference."):
+                    del sys.modules[k]
+            sys.modules.update(saved_modules)
+
 
