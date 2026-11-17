@@ -6,6 +6,7 @@ Per implementation brief §3.1–3.7 and §11.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
 import time
 from dataclasses import dataclass, field
@@ -107,7 +108,7 @@ class MattingEngine:
     @property
     def loaded(self) -> bool:
         """Whether the engine is currently loaded and ready for inference."""
-        return self._loaded and (self.model is not None or hasattr(self, "_predict_alpha"))
+        return self._loaded and self.model is not None
 
     def load(self) -> None:
         """Lazily load ViTMatte model and processor onto device. Idempotent."""
@@ -161,6 +162,15 @@ class MattingEngine:
         except Exception:
             pass
 
+    def _runtime_device(self) -> str:
+        """Return runtime device string for metadata."""
+        return str(self.device) if self.device is not None else "cpu"
+
+    def _runtime_dtype(self) -> str:
+        """Return runtime dtype string for metadata."""
+        dev = self._runtime_device()
+        return "float16" if (dev.startswith("cuda") and self.use_fp16) else "float32"
+
     def _predict_alpha(self, image: Image.Image, trimap: np.ndarray) -> np.ndarray:
         """Run ViTMatte inference to predict alpha matte.
 
@@ -180,19 +190,25 @@ class MattingEngine:
         is_cuda = str(device).startswith("cuda")
 
         inputs = self.processor(images=rgb_pil, trimaps=trimap_pil, return_tensors="pt")
-        if isinstance(inputs, dict) and has_torch:
+        if hasattr(inputs, "to"):
+            inputs = inputs.to(device) or inputs
+        elif isinstance(inputs, Mapping):
             inputs = {
                 k: v.to(device) if hasattr(v, "to") else v
                 for k, v in inputs.items()
             }
 
         try:
-            if has_torch:
+            if has_torch and is_cuda:
                 ctx = (
                     torch.autocast(device_type="cuda", dtype=torch.float16)
-                    if (is_cuda and self.use_fp16)
+                    if self.use_fp16
                     else contextlib.nullcontext()
                 )
+            else:
+                ctx = contextlib.nullcontext()
+
+            if has_torch:
                 with torch.inference_mode(), ctx:
                     output = self.model(**inputs)
             else:
@@ -302,16 +318,8 @@ class MattingEngine:
         rgba = compose_rgba(image, alpha)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-        device_str = (
-            "cpu"
-            if isinstance(self, FakeMattingEngine)
-            else (str(self.device) if self.device is not None else "cpu")
-        )
-        dtype_str = (
-            "float32"
-            if isinstance(self, FakeMattingEngine)
-            else ("float16" if (device_str.startswith("cuda") and self.use_fp16) else "float32")
-        )
+        device_str = self._runtime_device()
+        dtype_str = self._runtime_dtype()
 
         return MattingResult(
             alpha=alpha,
@@ -360,6 +368,12 @@ class FakeMattingEngine(MattingEngine):
 
     def unload(self) -> None:
         self._loaded = False
+
+    def _runtime_device(self) -> str:
+        return "cpu"
+
+    def _runtime_dtype(self) -> str:
+        return "float32"
 
     def _predict_alpha(self, image: Image.Image, trimap: np.ndarray) -> np.ndarray:
         """Deterministic soft alpha computed via normalized distance transform."""

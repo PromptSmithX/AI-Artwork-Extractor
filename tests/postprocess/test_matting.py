@@ -10,9 +10,11 @@ Tests verify:
 - RGBA input alpha is multiplied correctly (A_out = alpha * orig_alpha / 255)
 - Calling refine before load raises MattingNotLoadedError
 - MattingEngine works with injected mock model/processor on CPU without real weights
+- MattingEngine dispatches BatchFeature UserDict to engine device via .to(device)
 - MattingEngine downscales when max_side is set and resizes alpha back
 - MattingOOMError is raised when CUDA OOM occurs
 """
+from collections import UserDict
 from types import SimpleNamespace
 
 import numpy as np
@@ -211,6 +213,52 @@ def test_matting_engine_with_mock_model_and_processor():
     assert np.all(res.alpha[res.trimap == 0] == 0.0)
     assert np.all(res.alpha[res.trimap == 255] == 1.0)
     assert np.all(res.alpha[res.trimap == 128] == 0.8)
+
+
+def test_matting_engine_userdict_processor_output_device_dispatch():
+    """BatchFeature-like UserDict processor output moves to engine device via .to(device)."""
+    class FakeBatchFeature(UserDict):
+        def __init__(self, data):
+            super().__init__(data)
+            self.device_called_with = None
+
+        def to(self, device):
+            self.device_called_with = device
+            return self
+
+    class FakeProcessor:
+        def __init__(self):
+            self.last_output = None
+
+        def __call__(self, images=None, trimaps=None, return_tensors="pt"):
+            feat = FakeBatchFeature({
+                "pixel_values": np.zeros((1, 4, 32, 32), dtype=np.float32)
+            })
+            self.last_output = feat
+            return feat
+
+    class FakeModel:
+        def __call__(self, **kwargs):
+            assert "pixel_values" in kwargs
+            return SimpleNamespace(alphas=np.full((1, 1, 32, 32), 0.75, dtype=np.float32))
+
+    proc = FakeProcessor()
+    model = FakeModel()
+    engine_device = "cpu"
+    engine = MattingEngine(device=engine_device, model=model, processor=proc)
+    engine.load()
+
+    image = Image.new("RGB", (32, 32), (50, 100, 150))
+    mask = np.zeros((32, 32), dtype=np.uint8)
+    mask[8:24, 8:24] = 255
+
+    res = engine.refine(image, mask)
+
+    assert proc.last_output is not None
+    assert proc.last_output.device_called_with == engine_device
+    assert res.alpha.shape == (32, 32)
+    assert res.rgba.size == (32, 32)
+    assert np.all(res.alpha[res.trimap == 128] == 0.75)
 
 
 def test_matting_engine_max_side_downscale():
