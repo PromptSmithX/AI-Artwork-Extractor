@@ -103,7 +103,7 @@ Sơ đồ tổng thể:
 - POD template placement, DPI automation.
 - Database, user login, phân quyền nhiều nhân viên.
 - Queue/job scheduler và xử lý nhiều người cùng lúc.
-- Tự động dewarp 3D hoặc auto-mesh không cần sự tương tác của designer (công cụ `doc-dewarping` theo mô hình mặt trụ cổ điển đã được chủ động bỏ qua vì không phù hợp với nếp vải mềm, nhãn thêu và bề mặt cong phức tạp).
+- Tự động dewarp 3D hoặc auto-mesh không cần sự tương tác của designer (công cụ `doc-dewarping` (P4) được chủ động bỏ qua theo quyết định phạm vi của người dùng trong lần lặp này; brief ghi nhận các giới hạn đối với nếp gấp vải và bề mặt không phải hình trụ).
 
 ### 2.3. Tính năng Hậu xử lý (Post-processing) — Đã triển khai (Opt-in)
 
@@ -797,7 +797,7 @@ Tập trung vào một màn hình duy nhất: upload, prompt, canvas box, candid
 
 ### Bước 5 — Chốt các cải tiến tiếp theo
 
-Hệ thống đã hoàn thiện tích hợp module hậu xử lý (Edge Refinement ViTMatte-S, 4-point Perspective, TPS Mesh Warp theo hình thức opt-in; công cụ doc-dewarping đã được chủ động bỏ qua do không phù hợp nếp vải). Các cải tiến tiếp theo sau demo có thể cân nhắc: brush/eraser tinh chỉnh thủ công từng pixel, tách multi-artwork tự động hàng loạt, xuất file PSD nhiều layer hay tiện ích tích hợp sâu với Photoshop UXP.
+Hệ thống đã hoàn thiện tích hợp module hậu xử lý (Edge Refinement ViTMatte-S, 4-point Perspective, TPS Mesh Warp theo hình thức opt-in; công cụ doc-dewarping đã được chủ động bỏ qua theo quyết định phạm vi của người dùng trong lần lặp này). Các cải tiến tiếp theo sau demo có thể cân nhắc: brush/eraser tinh chỉnh thủ công từng pixel, tách multi-artwork tự động hàng loạt, xuất file PSD nhiều layer hay tiện ích tích hợp sâu với Photoshop UXP.
 
 ---
 

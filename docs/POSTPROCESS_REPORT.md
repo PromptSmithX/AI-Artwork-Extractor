@@ -29,11 +29,14 @@ The implemented post-processing feature introduces:
 
 ## 2. Source Code Changes & Files Added
 
-Across the entire post-processing implementation (`dev` branch), changes are structured cleanly across backend, runtime, frontend, tests, and documentation:
+Across the repository, source code changes are tracked across the following git ranges:
 
 ```text
-Summary of Git Stats (Feature Implementation Tasks W1-A through W3-B):
-  49 files changed, 11,677 insertions(+), 263 deletions(-)
+Summary of Git Stats:
+- Entire dev branch compared to main (git diff --shortstat main...dev):
+  147 files changed, 32949 insertions(+), 1 deletion(-)
+- Post-process feature scope (git diff --shortstat 1df9838..dev, Tasks W1-A through W3-B):
+  49 files changed, 11677 insertions(+), 263 deletions(-)
 ```
 
 ### A. Backend Post-processing Package (`server_reference/postprocess/`)
@@ -99,39 +102,57 @@ Every automated test suite was executed in the workspace environment before docu
 ### Backend Python Suite (`pytest`)
 ```text
 Command: C:\Users\TPV\miniconda3\python.exe -m pytest
-Result : 183 passed in 15.06s
+Result : 183 passed in 15.23s
 Exit   : 0
 ```
 
-Breakdown of pytest test suites:
-- `tests/postprocess/test_trimap.py`: 22 tests (trimap generation, kernel oddness validation, empty mask error, erosion progressive fallback, border contact warning).
-- `tests/postprocess/test_matting.py`: 24 tests (lazy loading, FakeMattingEngine, distance transform alpha, compose_rgba byte-exactness, max_side downscaling and linear upscaling).
-- `tests/postprocess/test_perspective.py`: 26 tests (4-point clockwise ordering TL->TR->BR->BL, non-convex rejection, collinear rejection, auto-size calculation, synchronized RGB/alpha warp).
-- `tests/postprocess/test_mesh_warp.py`: 25 tests (TPS RBFInterpolator, cv2.remap chunking, default_grid_points 3×3, duplicate and collinear point rejection, outside zero-alpha).
-- `tests/postprocess/test_pipeline.py`: 14 tests (run_matte padded crop ROI, small mask skip, run_dewarp perspective and tps execution).
-- `tests/server/test_postprocess_api.py`: 24 tests (`/api/v1/postprocess/matte` and `/api/v1/postprocess/dewarp`, lock concurrency 409, matting disabled 503, simulated OOM 507, 422 validation).
-- `tests/server/test_api.py`: 13 tests (health, assistant, segment, CORS, auth).
-- `tests/server/test_export.py`: 11 tests (lean/full profile, cutout RGB/alpha, padding clamping).
-- `tests/server/test_sam3_engine.py`: 4 tests (SegResult dataclass, engine contracts).
-- `tests/assistant/`: 10 tests (assistant suggest, JSON parser, prompt cleaning).
-- `tests/colab/`: 10 tests (build_notebook generation, server_main VRAM hook and lazy loader).
+Exact per-file test counts (collected via `pytest --collect-only -q`):
+- `tests/assistant/test_assistant.py`: 18
+- `tests/assistant/test_parser.py`: 12
+- `tests/assistant/test_system_prompt.py`: 5
+- `tests/colab/test_notebook_generation.py`: 22
+- `tests/colab/test_server_main.py`: 19
+- `tests/postprocess/test_matting.py`: 11
+- `tests/postprocess/test_mesh_warp.py`: 12
+- `tests/postprocess/test_perspective.py`: 12
+- `tests/postprocess/test_pipeline.py`: 11
+- `tests/postprocess/test_trimap.py`: 10
+- `tests/server/test_api.py`: 22
+- `tests/server/test_export.py`: 13
+- `tests/server/test_postprocess_api.py`: 12
+- `tests/server/test_sam3_engine.py`: 4
+Total: **183 passed** across 14 test files.
 
 ### Frontend Web UI Suite (`Vitest`)
 ```text
 Command: npm test (in web_app/)
 Result : 119 passed, 2 skipped (121 total tests in 20 test files)
-Duration: 5.40s
+Duration: 5.24s
 Exit   : 0
 ```
 
-Breakdown of web app test suites:
-- `PostprocessPanel.test.tsx`: 4 tests (panel rendering, toggle controls, refine preview tab switching, apply/discard actions).
-- `SvgFlattenOverlay.test.tsx`: 4 tests (interactive SVG 4 corners, TPS mesh points, drag handling, numbered labels).
-- `ExportPanel.test.tsx`: 4 tests (general ZIP download, versioned export radio switch, refined full-cutout composition).
-- `store.test.ts`: 31 tests (postprocess state management, refine/flatten action cycles, error handling, versioned export).
-- `parsePostprocess.test.ts`: 4 tests (matte and dewarp ZIP parsing, Blob URL creation).
-- `fullCutout.test.ts`: 8 tests (1 skipped integration) (browser canvas composition of lean crops and refined cutouts).
-- Other web tests: 66 tests (API client, box geometry, candidate strip, candidate card, connection modal, prompt selector, shortcuts).
+Exact per-file test counts (verified via `npx vitest run --reporter=verbose`):
+- `src/state/store.test.ts`: 31 passed
+- `src/core/api/client.test.ts`: 22 passed
+- `src/core/geometry/box.test.ts`: 12 passed
+- `src/core/export/fullCutout.test.ts`: 7 passed, 1 skipped
+- `src/core/zip/parseResult.test.ts`: 7 passed
+- `src/core/config/storage.test.ts`: 6 passed
+- `src/features/postprocess/PostprocessPanel.test.tsx`: 4 passed
+- `src/features/postprocess/SvgFlattenOverlay.test.tsx`: 4 passed
+- `src/features/export/ExportPanel.test.tsx`: 4 passed
+- `src/core/zip/parsePostprocess.test.ts`: 4 passed
+- `src/features/candidates/CandidateStrip.test.tsx`: 3 passed
+- `src/features/canvas/SvgBoxOverlay.test.tsx`: 3 passed
+- `src/features/prompt/SuggestionCard.test.tsx`: 3 passed
+- `src/features/connection/ConnectionModal.test.tsx`: 2 passed
+- `src/features/preview/CandidatePreviewModal.test.tsx`: 2 passed
+- `src/features/prompt/SamPromptInput.test.tsx`: 2 passed
+- `src/features/candidates/CandidateCard.test.tsx`: 1 passed
+- `src/features/prompt/ModeSelector.test.tsx`: 1 passed
+- `src/core/types.test.ts`: 1 passed
+- `src/core/api/integration.test.ts`: 1 skipped
+Total: **119 passed, 2 skipped** across 20 test files.
 
 ### Code Quality & Static Analysis
 - **TypeScript (`tsc -b --noEmit`):** 0 errors.
@@ -183,16 +204,16 @@ Evaluation Rubric:
 
 ## 7. Comparison with Brief Proposals: What the Code Actually Does
 
-The implementation followed the brief closely while making several pragmatic engineering refinements based on real-world stability:
+The implementation followed the brief while adhering strictly to verified code and behavior:
 
-| Area | Brief Proposal (§8, §9) | Actual Implementation in Code | Rationale for Deviation / Refinement |
+| Area | Brief Proposal | Actual Implementation in Code | Rationale for Design in Code |
 |---|---|---|---|
-| **Perspective Point Validation** | Brief suggested accepting 4 points. | Strict clockwise strictly convex quad validation (`_validate_source_points`). Collinear points, non-convex quads, and counter-clockwise points raise HTTP 422. | OpenCV `warpPerspective` crashes or generates inverted/infinity coordinates when fed degenerate or non-convex quads. |
-| **TPS Memory Management** | Brief suggested `RBFInterpolator` and `cv2.remap`. | Evaluates `rbf(coords)` and `cv2.remap` in row-wise chunks (131,072 pixels per chunk). | Evaluating full coordinate grids on high-resolution images (e.g. 4000×3000 = 12M pixels) causes sudden multi-gigabyte RAM spikes in SciPy. Chunking keeps memory flat. |
-| **VRAM Protection Policy** | Brief suggested unloading Qwen or SAM if VRAM is low. | `before_matting` hook unloads **Qwen only** if free VRAM < 1.5GB; **SAM 3 is never touched or unloaded**. | SAM 3 takes 15–25 seconds to reload from disk/VRAM. Unloading SAM would cripple user experience. Qwen can be unloaded and reloaded in 2–3 seconds without disrupting the main segmentation workflow. |
-| **Matting Resolution Cap** | Brief suggested resizing crop if too large. | Implemented `VITMATTE_MAX_SIDE = 1536`. If ROI exceeds 1536px, image and trimap are downscaled for inference, and predicted alpha is resized back via bilinear interpolation. | Prevents CUDA OOM on large crops on a 16GB T4 GPU while preserving exact input dimensions. |
-| **doc-dewarping Integration (P4)** | Brief proposed testing `PINTO0309/doc-dewarping` as an alternative backend. | **Intentionally skipped from default pipeline.** | Engineering analysis confirmed `doc-dewarping` relies on classical text-line extraction and generalized cylindrical surface models. It cannot model soft fabric folds, embroidery patches, curved cap crowns, or backpacks without structured text lines. TPS with interactive control points was implemented instead. |
-| **Pipeline Order** | Brief mentioned geometry and matting orchestration. | Frontend supports independent and chained operations with recommended order **Flatten then Refine**. | Warping an already-refined alpha risks bilinear interpolation blur on delicate alpha strands. Flattening the RGB image first, followed by edge refinement on the flattened geometry, produces sharper boundaries. |
+| **Perspective Point Validation** | Brief suggested accepting 4 points. | Strict clockwise strictly convex quad validation (`_validate_source_points`). Collinear points, non-convex quads, and counter-clockwise points raise HTTP 422. | Validation rejects degenerate, collinear, non-convex, and counter-clockwise quadrilaterals with a clear HTTP 422 error and descriptive detail, ensuring mathematically well-defined input before computing homography. |
+| **TPS Memory Management** | Brief suggested `RBFInterpolator` and `cv2.remap`. | Evaluates `rbf(coords)` and `cv2.remap` in row-wise chunks (131,072 pixels per chunk). | Bounding memory during inverse map evaluation prevents large RAM allocations when processing high-resolution outputs in SciPy. |
+| **VRAM Protection Policy** | Brief §3.6: Auto-unload Qwen if VRAM is low; never auto-unload SAM 3. | `before_matting` hook unloads Qwen when free VRAM < 1.5GB; SAM 3 is never touched. | Follows the brief §3.6 rule: SAM 3 remains resident as the core segmentation engine, while Qwen is unloaded on demand to free GPU memory headroom for ViTMatte. |
+| **Matting Resolution Cap** | Brief suggested resizing crop if too large. | Implemented `VITMATTE_MAX_SIDE = 1536`. If ROI exceeds 1536px, image and trimap are downscaled for inference, and predicted alpha is resized back via bilinear interpolation. | Prevents potential CUDA OOM on large crops on a 16GB T4 GPU while returning output alpha at the original crop dimensions. |
+| **doc-dewarping Integration (P4)** | Brief §6, §12: Optional P4 spike on curved cylindrical labels using doc-dewarping. | Skipped in this iteration by scope decision; not integrated. | Skipped by the user's scope decision for this iteration. As documented in brief §6, folded and non-cylindrical surfaces are known limitations of doc-dewarping's cylindrical model, so 2D TPS control-point warping was prioritized for curved apparel artwork. |
+| **Pipeline Order** | Brief §2: Recommended order when both are used: dewarp first on crop, then matte on the warped cutout. | Frontend and pipeline support both independent and chained operations with recommended order: Flatten then Refine. | Follows brief §2 rationale: when dewarping is performed first, alpha matting predicts edge transparency directly in the final geometric coordinate system of the flattened artwork. |
 
 ---
 
@@ -211,7 +232,7 @@ The following known physical and algorithmic boundaries must be kept in mind:
 5. **Deep Fabric Folds Cannot Be Flattened:**
    If a garment has deep physical creases where artwork is folded underneath itself, 2D dewarping cannot reconstruct hidden pixels.
 6. **doc-dewarping Was Not Integrated:**
-   As noted in Section 7, document-specific cylindrical unrolling is unsuitable for apparel textures.
+   As noted in Section 7, doc-dewarping was skipped by the user's scope decision for this iteration; its cylindrical model is documented to fail on folded or non-cylindrical surfaces.
 7. **Real Colab T4 ViTMatte Inference Pending User Benchmark:**
    Automated unit tests verified `FakeMattingEngine` on CPU and verified that model classes import cleanly without PyTorch locally. Live validation of the real Hugging Face checkpoint weights on Tesla T4 remains to be executed by the user.
 
@@ -221,7 +242,7 @@ The following known physical and algorithmic boundaries must be kept in mind:
 
 To ensure zero disruption to designers who do not require edge refinement or dewarping:
 1. `ENABLE_VITMATTE = False` is hardcoded in Cell 1b of the Colab notebook.
-2. When matting is disabled, `/health` reports `matting_enabled: false`, and the Web UI disables the "Refine edges" toggle with an explanatory tooltip.
+2. When matting is disabled on the server (`matting_enabled: false` in `/health`), `PostprocessPanel.tsx` disables the "Refine edges" checkbox (`disabled={isMattingDisabled}` with `cursor: 'not-allowed'`), renders the label in muted text (`var(--text-muted)`), and displays an italic note underneath: *"Edge refinement (ViTMatte) is disabled on this server."*
 3. If a user calls `/api/v1/postprocess/matte` while disabled, the server returns a clean `503 Service Unavailable` with a descriptive message.
 4. Calling `/api/v1/segment` executes the proven SAM 3 pipeline without touching any postprocess code.
 5. The `Original` export option remains the primary, unchanged export path.

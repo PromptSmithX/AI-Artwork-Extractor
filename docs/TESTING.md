@@ -32,13 +32,13 @@ Bảng dưới đây ánh xạ chi tiết 21 ca kiểm thử chức năng cho gi
 | **F12** | Ứng xử khi Colab / Tunnel bị ngắt kết nối | 1. Dừng Cloudflare tunnel hoặc tắt server backend.<br>2. Thao tác trên Web UI (bấm Bóc tách hoặc mở ConnectionModal). | Web UI không bị crash trắng trang; thanh trạng thái chuyển sang màu đỏ (**Disconnected**); hiển thị Toast thông báo lỗi mất kết nối; hướng dẫn mở 'Cài đặt kết nối API' để kiểm tra hoặc cập nhật URL mới. | **Automated** (`web_app/src/core/api/client.test.ts`, `web_app/src/state/store.test.ts`) + Manual simulation |
 | **F13** | Kiểm tra phân quyền Bearer Token | 1. Gửi request không kèm header `Authorization` hoặc kèm sai token.<br>2. Thử nhập sai token trong ConnectionModal và bấm 'Lưu & Kiểm tra'. | Server từ chối request với mã lỗi HTTP **401 Unauthorized** (`{"detail": "..."}`); Web UI hiển thị Toast lỗi xác thực không thành công; không cho phép truy cập trái phép. | **Automated** (`tests/server/test_api.py`, `web_app/src/core/api/client.test.ts`, `web_app/src/features/connection/ConnectionModal.test.tsx`) |
 | **F14** | Khả năng tự phục hồi khi Qwen OOM / tắt | 1. Giả lập trường hợp Qwen bị lỗi bộ nhớ VRAM hoặc bị tắt (`ENABLE_QWEN=False`).<br>2. Thực hiện trích xuất thủ công với SAM 3 trên Web UI. | Qwen tự ngắt tải an toàn, trả về 503 cho endpoint assistant; header/modal hiển thị Qwen không khả dụng; panel Assistant thông báo trạng thái; luồng trích xuất thủ công với SAM 3 (`text`, `box`, `text_box`) vẫn hoạt động độc lập bình thường. | **Automated** (`tests/server/test_api.py`, `tests/assistant/test_assistant.py`, `web_app/src/core/api/client.test.ts`) + Manual trên Colab |
-| **F15** | Sinh Trimap và cơ chế Fallback thích ứng | 1. Truyền binary mask vào `generate_trimap` với kernel size và iterations tùy chỉnh.<br>2. Thử nghiệm các ca biên: mask rỗng (`EmptyMaskError`), mask quá nhỏ (<16px), chi tiết 1-pixel.<br>3. Thử nghiệm xói mòn (erosion) làm mất toàn bộ tiền cảnh. | Trimap tạo ra chỉ chứa 3 giá trị `{0, 128, 255}`; sure-FG nằm gọn trong mask; sure-BG nằm ngoài dilated mask; khi erosion làm rỗng sure-FG, thuật toán tự động giảm kernel/iterations và fallback an toàn về mask gốc kèm cảnh báo; phát hiện và cảnh báo vùng chạm biên crop. | **Automated** (`tests/postprocess/test_trimap.py` — 22 tests) |
-| **F16** | Tinh chỉnh viền ViTMatte-S & Alpha Compositing | 1. Khởi tạo `MattingEngine` (lazy loading) và `FakeMattingEngine` trên CPU.<br>2. Chạy `refine()` với ảnh RGB/RGBA và mask.<br>3. Kiểm tra tự động thu nhỏ nếu kích thước > `max_side` (1536px) và phóng to alpha trở lại.<br>4. Ghép alpha với RGB qua `compose_rgba`. | Engine nạp lười thành công; alpha output được kẹp chặt trong `[0.0, 1.0]`; sure-FG=1.0, sure-BG=0.0; pixel RGB giữ nguyên byte-exact 100%; kênh alpha được nhân chính xác nếu ảnh đầu vào có alpha; uint8 chỉ được làm tròn ở bước cuối (không threshold). | **Automated** (`tests/postprocess/test_matting.py` — 24 tests) |
-| **F17** | Nắn thẳng phối cảnh 4 góc (Perspective Transform) | 1. Đặt 4 điểm góc nguồn theo chiều kim đồng hồ (TL → TR → BR → BL).<br>2. Kiểm tra các điều kiện suy biến: điểm ngoài ảnh (>1px), điểm thẳng hàng, tứ giác không lồi (non-convex), thứ tự ngược chiều kim đồng hồ.<br>3. Warp đồng thời RGB và alpha/mask bằng ma trận Homography $H$. | Kiểm tra toán học bắt chính xác các tứ giác suy biến và trả về lỗi rõ ràng (HTTP 422); tự động suy ra kích thước đầu ra nếu chưa có; RGB và alpha được biến đổi bằng cùng một ánh xạ; vùng ngoài biên biến đổi nhận alpha = 0.0 (trong suốt). | **Automated** (`tests/postprocess/test_perspective.py` — 26 tests) |
-| **F18** | Làm phẳng bằng lưới điểm điều khiển TPS Mesh Warp | 1. Cung cấp $N \ge 3$ điểm điều khiển nguồn và đích.<br>2. Kiểm tra các ca lỗi: số điểm lệch nhau, điểm trùng nhau (<0.5px), điểm thẳng hàng.<br>3. Sinh lưới tự động bằng `default_grid_points` (lưới 3×3 = 9 điểm).<br>4. Xây dựng inverse map bằng SciPy `RBFInterpolator` (kernel thin_plate_spline) và tính toán qua `cv2.remap` chia chunk (131,072 px/chunk). | Inverse map mượt mà, không sinh lỗ thủng pixel; chia chunk giúp khống chế đỉnh tiêu thụ RAM; RGB và alpha biến đổi đồng bộ tuyệt đối; vùng ngoài khung nhận alpha = 0.0. | **Automated** (`tests/postprocess/test_mesh_warp.py` — 25 tests) |
-| **F19** | Pipeline hậu xử lý & Endpoints FastAPI Postprocess | 1. Gửi request `POST /api/v1/postprocess/matte` với image và mask.<br>2. Gửi request `POST /api/v1/postprocess/dewarp` với mode perspective/tps.<br>3. Kiểm tra khóa đơn nhiệm (409 Conflict khi gửi song song).<br>4. Kiểm tra khi `enable_matting = False` (HTTP 503) và khi CUDA OOM (HTTP 507). | Endpoints phản hồi HTTP 200 kèm file ZIP chứa PNGs và JSON metadata chuẩn schema Pydantic; bắt giữ lỗi OOM an toàn trả về 507 và không ảnh hưởng tới SAM 3; không log dữ liệu nhị phân hoặc token. | **Automated** (`tests/postprocess/test_pipeline.py` — 14 tests, `tests/server/test_postprocess_api.py` — 24 tests) |
+| **F15** | Sinh Trimap và cơ chế Fallback thích ứng | 1. Truyền binary mask vào `generate_trimap` với kernel size và iterations tùy chỉnh.<br>2. Thử nghiệm các ca biên: mask rỗng (`EmptyMaskError`), mask quá nhỏ (<16px), chi tiết 1-pixel.<br>3. Thử nghiệm xói mòn (erosion) làm mất toàn bộ tiền cảnh. | Trimap tạo ra chỉ chứa 3 giá trị `{0, 128, 255}`; sure-FG nằm gọn trong mask; sure-BG nằm ngoài dilated mask; khi erosion làm rỗng sure-FG, thuật toán tự động giảm kernel/iterations và fallback an toàn về mask gốc kèm cảnh báo; phát hiện và cảnh báo vùng chạm biên crop. | **Automated** (`tests/postprocess/test_trimap.py` — 10 tests) |
+| **F16** | Tinh chỉnh viền ViTMatte-S & Alpha Compositing | 1. Khởi tạo `MattingEngine` (lazy loading) và `FakeMattingEngine` trên CPU.<br>2. Chạy `refine()` với ảnh RGB/RGBA và mask.<br>3. Kiểm tra tự động thu nhỏ nếu kích thước > `max_side` (1536px) và phóng to alpha trở lại.<br>4. Ghép alpha với RGB qua `compose_rgba`. | Engine nạp lười thành công; alpha output được kẹp chặt trong `[0.0, 1.0]`; sure-FG=1.0, sure-BG=0.0; pixel RGB giữ nguyên byte-exact 100%; kênh alpha được nhân chính xác nếu ảnh đầu vào có alpha; uint8 chỉ được làm tròn ở bước cuối (không threshold). | **Automated** (`tests/postprocess/test_matting.py` — 11 tests) |
+| **F17** | Nắn thẳng phối cảnh 4 góc (Perspective Transform) | 1. Đặt 4 điểm góc nguồn theo chiều kim đồng hồ (TL → TR → BR → BL).<br>2. Kiểm tra các điều kiện suy biến: điểm ngoài ảnh (>1px), điểm thẳng hàng, tứ giác không lồi (non-convex), thứ tự ngược chiều kim đồng hồ.<br>3. Warp đồng thời RGB và alpha/mask bằng ma trận Homography $H$. | Kiểm tra toán học bắt chính xác các tứ giác suy biến và trả về lỗi rõ ràng (HTTP 422); tự động suy ra kích thước đầu ra nếu chưa có; RGB và alpha được biến đổi bằng cùng một ánh xạ; vùng ngoài biên biến đổi nhận alpha = 0.0 (trong suốt). | **Automated** (`tests/postprocess/test_perspective.py` — 12 tests) |
+| **F18** | Làm phẳng bằng lưới điểm điều khiển TPS Mesh Warp | 1. Cung cấp $N \ge 3$ điểm điều khiển nguồn và đích.<br>2. Kiểm tra các ca lỗi: số điểm lệch nhau, điểm trùng nhau (<0.5px), điểm thẳng hàng.<br>3. Sinh lưới tự động bằng `default_grid_points` (lưới 3×3 = 9 điểm).<br>4. Xây dựng inverse map bằng SciPy `RBFInterpolator` (kernel thin_plate_spline) và tính toán qua `cv2.remap` chia chunk (131,072 px/chunk). | Inverse map mượt mà, không sinh lỗ thủng pixel; chia chunk giúp khống chế đỉnh tiêu thụ RAM; RGB và alpha biến đổi đồng bộ tuyệt đối; vùng ngoài khung nhận alpha = 0.0. | **Automated** (`tests/postprocess/test_mesh_warp.py` — 12 tests) |
+| **F19** | Pipeline hậu xử lý & Endpoints FastAPI Postprocess | 1. Gửi request `POST /api/v1/postprocess/matte` với image và mask.<br>2. Gửi request `POST /api/v1/postprocess/dewarp` với mode perspective/tps.<br>3. Kiểm tra khóa đơn nhiệm (409 Conflict khi gửi song song).<br>4. Kiểm tra khi `enable_matting = False` (HTTP 503) và khi CUDA OOM (HTTP 507). | Endpoints phản hồi HTTP 200 kèm file ZIP chứa PNGs và JSON metadata chuẩn schema Pydantic; bắt giữ lỗi OOM an toàn trả về 507 và không ảnh hưởng tới SAM 3; không log dữ liệu nhị phân hoặc token. | **Automated** (`tests/postprocess/test_pipeline.py` — 11 tests, `tests/server/test_postprocess_api.py` — 12 tests) |
 | **F20** | Web UI Post-process Panel & Multi-version Export | 1. Chọn candidate mask để mở panel Hậu xử lý.<br>2. Bật 'Refine edges', chỉnh slider kernel lẻ, bấm 'Preview refinement', duyệt qua các tab xem trước và thanh trượt so sánh CompareSlider.<br>3. Bật 'Flatten artwork', click 4 góc (Perspective) hoặc dùng lưới 3×3 (TPS), bấm 'Preview flatten'.<br>4. Bấm Apply hoặc Discard.<br>5. Chọn phiên bản xuất (`Original`, `Refined`, `Flattened`) trong ExportPanel. | Giao diện điều khiển mượt mà, phản ánh đúng trạng thái opt-in; khi Apply, phiên bản xuất mới xuất hiện trong SegmentedControl; Web UI tự động ghép full-canvas refined cutout losslessly; tải về đúng asset đã chọn mà không bao giờ ghi đè kết quả gốc. | **Automated** (`web_app/src/features/postprocess/PostprocessPanel.test.tsx`, `SvgFlattenOverlay.test.tsx`, `web_app/src/features/export/ExportPanel.test.tsx`, `web_app/src/state/store.test.ts`, `web_app/src/core/zip/parsePostprocess.test.ts`, `web_app/src/core/export/fullCutout.test.ts`) |
-| **F21** | Tích hợp Colab Runtime & Sinh Notebook tự động | 1. Chạy script sinh notebook `colab/build_notebook.py`.<br>2. Kiểm tra cell cấu hình 1b: `ENABLE_VITMATTE`, `VITMATTE_MAX_SIDE`, `VITMATTE_MIN_FREE_VRAM_GB`, `MAX_POSTPROCESS_SIDE`.<br>3. Kiểm tra hook `before_matting`: tự động giải phóng Qwen khi VRAM trống < 1.5GB.<br>4. Kiểm tra cell smoke test kiểm tra cả dewarp và matte qua Public Cloudflare Tunnel. | Notebook được sinh tự động đồng bộ 100% với mã nguồn tham chiếu; unit tests cho runtime Colab và notebook generator đều pass; smoke test Colab kiểm thử thành công qua tunnel. | **Automated** (`tests/colab/test_notebook_generation.py` — 15 tests, `tests/colab/test_server_main.py` — 10 tests) |
+| **F21** | Tích hợp Colab Runtime & Sinh Notebook tự động | 1. Chạy script sinh notebook `colab/build_notebook.py`.<br>2. Kiểm tra cell cấu hình 1b: `ENABLE_VITMATTE`, `VITMATTE_MAX_SIDE`, `VITMATTE_MIN_FREE_VRAM_GB`, `MAX_POSTPROCESS_SIDE`.<br>3. Kiểm tra hook `before_matting`: tự động giải phóng Qwen khi VRAM trống < 1.5GB.<br>4. Kiểm tra cell smoke test kiểm tra cả dewarp và matte qua Public Cloudflare Tunnel. | Notebook được sinh tự động đồng bộ 100% với mã nguồn tham chiếu; unit tests cho runtime Colab và notebook generator đều pass; smoke test Colab kiểm thử thành công qua tunnel. | **Automated** (`tests/colab/test_notebook_generation.py` — 22 tests, `tests/colab/test_server_main.py` — 19 tests) |
 
 ---
 
@@ -96,29 +96,29 @@ Chạy toàn bộ 183 bài test backend:
 ```bash
 python -m pytest -v
 ```
-*(Kết quả kỳ vọng: `183 passed` trong khoảng 12–16 giây).*
+*(Kết quả: `183 passed` trên môi trường CPU).*
 
 Chạy riêng các nhóm test hậu xử lý:
 ```bash
-# Kiểm thử trimap generator (22 tests)
+# Kiểm thử trimap generator (10 tests)
 python -m pytest tests/postprocess/test_trimap.py -v
 
-# Kiểm thử ViTMatte engine và FakeMattingEngine (24 tests)
+# Kiểm thử ViTMatte engine và FakeMattingEngine (11 tests)
 python -m pytest tests/postprocess/test_matting.py -v
 
-# Kiểm thử 4-point perspective transform (26 tests)
+# Kiểm thử 4-point perspective transform (12 tests)
 python -m pytest tests/postprocess/test_perspective.py -v
 
-# Kiểm thử Thin Plate Spline mesh warp (25 tests)
+# Kiểm thử Thin Plate Spline mesh warp (12 tests)
 python -m pytest tests/postprocess/test_mesh_warp.py -v
 
-# Kiểm thử postprocess pipeline (14 tests)
+# Kiểm thử postprocess pipeline (11 tests)
 python -m pytest tests/postprocess/test_pipeline.py -v
 
-# Kiểm thử FastAPI endpoints postprocess (24 tests)
+# Kiểm thử FastAPI endpoints postprocess (12 tests)
 python -m pytest tests/server/test_postprocess_api.py -v
 
-# Kiểm thử sinh notebook Colab và server_main (25 tests)
+# Kiểm thử sinh notebook Colab và server_main (41 tests: 22 notebook generation + 19 server_main)
 python -m pytest tests/colab/ -v
 ```
 
@@ -171,7 +171,7 @@ Mỗi ảnh tạo ra bộ ba (triplet) kết quả:
 - [ ] **Hiện tượng viền màu (Halo / Spill):** Có bị lem màu nền xung quanh vào rìa artwork không?
 - [ ] **Độ mờ hợp lý:** Vùng bán trong suốt (translucent) có tự nhiên hay bị trong suốt quá mức?
 - [ ] **Sự ưa thích của Designer:** Kết quả matting có vượt trội và thẩm mỹ hơn mask nhị phân gốc không?
-- [ ] **Bộ nhớ VRAM & Thời gian:** Thời gian phản hồi có dưới 2–3 giây và VRAM có nằm trong ngưỡng an toàn không?
+- [ ] **Bộ nhớ VRAM & Thời gian:** Thời gian phản hồi và dung lượng VRAM thực tế đo được trên Colab T4 (kỳ vọng phù hợp tương tác designer, không gây OOM hay ngắt tunnel)?
 
 ### Phase B — Geometry Dewarp Test Checklist (Perspective & TPS)
 
