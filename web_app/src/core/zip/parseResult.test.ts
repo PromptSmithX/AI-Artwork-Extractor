@@ -184,4 +184,113 @@ describe('parseSegmentZip', () => {
     const badBlob = new Blob(['not a zip file'], { type: 'application/zip' })
     await expect(parseSegmentZip(badBlob)).rejects.toThrow(ApiError)
   })
+
+  it('accepts auto metadata (mode "auto", rank_score/sources/inside_box_ratio and auto block)', async () => {
+    const metadata: SegmentMetadata = {
+      prompt: 'patch, embroidery',
+      mode: 'auto',
+      bbox_input: [0.5, 0.5, 0.4, 0.3],
+      image_size: [1000, 1000],
+      confidence_threshold: 0.35,
+      crop_padding_px: 12,
+      elapsed_ms: 150,
+      num_candidates: 2,
+      num_candidates_total: 2,
+      candidates: [
+        {
+          id: 0,
+          score: 0.95,
+          rank_score: 0.98,
+          sources: ['letters', '[box]'],
+          inside_box_ratio: 0.99,
+          bbox_xyxy_px: [100, 100, 400, 400],
+          mask_area_px: 50000,
+          files: {
+            mask: 'candidate_00_mask.png',
+          },
+        },
+        {
+          id: 1,
+          score: 0.88,
+          rank_score: 0.85,
+          sources: ['[union]'],
+          inside_box_ratio: null,
+          bbox_xyxy_px: [120, 120, 380, 380],
+          mask_area_px: 30000,
+          files: {
+            mask: 'candidate_01_mask.png',
+          },
+        },
+      ],
+      auto: {
+        prompts: ['patch', 'embroidery'],
+        artwork_box: [100, 100, 400, 400],
+        box_cxcywh_norm: [0.25, 0.25, 0.3, 0.3],
+      },
+    }
+
+    const zip = new JSZip()
+    const folder = zip.folder('result')!
+    folder.file('metadata.json', JSON.stringify(metadata))
+    folder.file('candidate_00_mask.png', TINY_PNG)
+    folder.file('candidate_01_mask.png', TINY_PNG)
+
+    const zipBlob = await zip.generateAsync({ type: 'blob' })
+    const result = await parseSegmentZip(zipBlob)
+
+    expect(result.metadata.mode).toBe('auto')
+    expect(result.metadata.auto).toBeDefined()
+    expect(result.metadata.auto?.prompts).toEqual(['patch', 'embroidery'])
+    expect(result.metadata.auto?.artwork_box).toEqual([100, 100, 400, 400])
+    expect(result.candidates).toHaveLength(2)
+
+    expect(result.candidates[0].meta.rank_score).toBe(0.98)
+    expect(result.candidates[0].meta.sources).toEqual(['letters', '[box]'])
+    expect(result.candidates[0].meta.inside_box_ratio).toBe(0.99)
+
+    expect(result.candidates[1].meta.rank_score).toBe(0.85)
+    expect(result.candidates[1].meta.sources).toEqual(['[union]'])
+    expect(result.candidates[1].meta.inside_box_ratio).toBeNull()
+
+    result.dispose()
+  })
+
+  it('accepts old metadata without auto fields or rank_score/sources', async () => {
+    const oldMetadata = {
+      prompt: 'patch',
+      mode: 'text',
+      bbox_input: null,
+      image_size: [800, 600],
+      confidence_threshold: 0.35,
+      crop_padding_px: 12,
+      elapsed_ms: 100,
+      num_candidates: 1,
+      candidates: [
+        {
+          id: 0,
+          score: 0.9,
+          bbox_xyxy_px: [100, 100, 400, 400],
+          mask_area_px: 5000,
+          files: {
+            mask: 'candidate_00_mask.png',
+          },
+        },
+      ],
+    }
+
+    const zip = new JSZip()
+    zip.file('metadata.json', JSON.stringify(oldMetadata))
+    zip.file('candidate_00_mask.png', TINY_PNG)
+
+    const zipBlob = await zip.generateAsync({ type: 'blob' })
+    const result = await parseSegmentZip(zipBlob)
+
+    expect(result.metadata.mode).toBe('text')
+    expect(result.metadata.auto).toBeUndefined()
+    expect(result.candidates[0].meta.rank_score).toBeUndefined()
+    expect(result.candidates[0].meta.sources).toBeUndefined()
+    expect(result.candidates[0].meta.inside_box_ratio).toBeUndefined()
+
+    result.dispose()
+  })
 })

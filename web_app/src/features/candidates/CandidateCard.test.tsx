@@ -17,4 +17,36 @@ describe('CandidateCard', () => {
     fireEvent.click(screen.getByRole('button'))
     expect(onSelect).toHaveBeenCalledTimes(1)
   })
+
+  it('renders sources hint and rank_score when present', () => {
+    const baseCandidate = createMockCandidates()[0]
+    const candidateWithSources = {
+      ...baseCandidate,
+      meta: {
+        ...baseCandidate.meta,
+        sources: ['letters', '[box]'],
+        rank_score: 0.98,
+      },
+    }
+
+    render(<CandidateCard candidate={candidateWithSources} isSelected={false} onSelect={vi.fn()} />)
+
+    expect(screen.getByText('letters · [box]')).toBeInTheDocument()
+    expect(screen.getByText('★ 0.98')).toBeInTheDocument()
+  })
+
+  it('renders "Gộp nhiều phần" for union candidate sources', () => {
+    const baseCandidate = createMockCandidates()[0]
+    const unionCandidate = {
+      ...baseCandidate,
+      meta: {
+        ...baseCandidate.meta,
+        sources: ['[union]'],
+      },
+    }
+
+    render(<CandidateCard candidate={unionCandidate} isSelected={false} onSelect={vi.fn()} />)
+
+    expect(screen.getByText('Gộp nhiều phần')).toBeInTheDocument()
+  })
 })

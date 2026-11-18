@@ -2,6 +2,7 @@ import React, { useRef, useState, useEffect, useCallback } from 'react'
 import { useAppStore } from '../../state/store'
 import { EmptyState } from '../../components/EmptyState'
 import { SvgBoxOverlay } from './SvgBoxOverlay'
+import { SvgAssistantBoxOverlay } from './SvgAssistantBoxOverlay'
 import { ZoomControls } from './ZoomControls'
 import { SvgFlattenOverlay } from '../postprocess/SvgFlattenOverlay'
 
@@ -15,6 +16,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = ({ className = '', style })
   const image = useAppStore((s) => s.image)
   const mode = useAppStore((s) => s.mode)
   const box = useAppStore((s) => s.box)
+  const assistantBox = useAppStore((s) => s.assistantBox)
   const setBox = useAppStore((s) => s.setBox)
   const postprocess = useAppStore((s) => s.postprocess)
   const setFlattenPoints = useAppStore((s) => s.setFlattenPoints)
@@ -213,6 +215,15 @@ export const CanvasArea: React.FC<CanvasAreaProps> = ({ className = '', style })
           onBoxChange={setBox}
           disabled={postprocess.flattenEnabled}
         />
+
+        {/* Assistant AI Box Overlay */}
+        {assistantBox && (
+          <SvgAssistantBoxOverlay
+            displayWidth={displayWidth}
+            displayHeight={displayHeight}
+            assistantBox={assistantBox}
+          />
+        )}
 
         {/* Flatten Overlay with Perspective / TPS points */}
         {postprocess.flattenEnabled && (

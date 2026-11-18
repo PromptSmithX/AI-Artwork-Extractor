@@ -84,6 +84,23 @@ export const SuggestionCard: React.FC<SuggestionCardProps> = ({ className = '', 
         )}
       </div>
 
+      {/* AI Artwork Box Note */}
+      {suggestion.artwork_box && (
+        <div
+          data-testid="artwork-box-note"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            fontSize: '11px',
+            color: 'var(--status-green, #10b981)',
+          }}
+        >
+          <span>🎯</span>
+          <span>AI đã khoanh vùng artwork</span>
+        </div>
+      )}
+
       {/* Target Description */}
       <div>
         <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '2px' }}>
