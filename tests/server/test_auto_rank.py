@@ -198,3 +198,46 @@ def test_rank_candidates_no_union_without_box_and_sam_ordering():
     assert ranked.sources[1] == ["cand1"]
     assert ranked.rank_scores[0] == pytest.approx(0.92)
     assert ranked.rank_scores[1] == pytest.approx(0.75)
+
+
+def test_rank_candidates_downsampling_identity_on_small_image():
+    """Ranking result on an image below 512 is identical with downsampling (where step=1 is an identity)."""
+    h, w = 80, 80
+    box_1000 = [200, 200, 800, 800]  # pixel box [16:64, 16:64]
+
+    # Candidate 1: Inside box
+    m1 = np.zeros((1, h, w), dtype=bool)
+    m1[0, 20:40, 20:40] = True
+
+    # Candidate 2: Inside box (non-overlapping with cand1 for union)
+    m2 = np.zeros((1, h, w), dtype=bool)
+    m2[0, 42:60, 20:40] = True
+
+    # Candidate 3: Duplicate of Candidate 1 (IoU > 0.85) with lower score
+    m3 = np.zeros((1, h, w), dtype=bool)
+    m3[0, 20:39, 20:40] = True
+
+    # Candidate 4: Outside box
+    m4 = np.zeros((1, h, w), dtype=bool)
+    m4[0, 0:10, 0:10] = True
+
+    r1 = ("p1", SegResult(masks=m1, boxes_xyxy=np.array([[20, 20, 40, 40]], dtype=np.float32), scores=np.array([0.90], dtype=np.float32)))
+    r2 = ("p2", SegResult(masks=m2, boxes_xyxy=np.array([[20, 42, 40, 60]], dtype=np.float32), scores=np.array([0.85], dtype=np.float32)))
+    r3 = ("p3", SegResult(masks=m3, boxes_xyxy=np.array([[20, 20, 40, 39]], dtype=np.float32), scores=np.array([0.80], dtype=np.float32)))
+    r4 = ("p4", SegResult(masks=m4, boxes_xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32), scores=np.array([0.95], dtype=np.float32)))
+
+    results = [r1, r2, r3, r4]
+
+    # Rank with rank_candidates (downsampling step=1 on 80x80)
+    ranked = rank_candidates(results, image_size=(w, h), artwork_box_1000=box_1000)
+
+    # Validate:
+    # Candidate 4 dropped (outside)
+    # Candidate 3 merged into 1 (sources = ['p1', 'p3'])
+    # Union created from 1 and 2 and ranks first
+    assert len(ranked.rank_scores) == 3
+    assert ranked.sources[0] == ["[union]"]
+    assert set(ranked.sources[1]) == {"p1", "p3"}
+    assert ranked.sources[2] == ["p2"]
+    assert ranked.masks.shape == (3, 80, 80)
+

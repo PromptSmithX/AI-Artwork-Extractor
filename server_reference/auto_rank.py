@@ -71,6 +71,9 @@ def rank_candidates(
 ) -> RankedCandidates:
     """Deduplicate, rank, and optionally merge candidates from multiple prompt inferences.
 
+    Computes IoU, inside, and coverage statistics on masks downsampled to max side 512 for speed.
+    Outputs full-resolution masks.
+
     Args:
         results: List of (source_prompt, SegResult) pairs.
         image_size: (width, height) of the image.
@@ -78,8 +81,9 @@ def rank_candidates(
         max_candidates: Maximum number of candidates to return.
     """
     w, h = int(image_size[0]), int(image_size[1])
+    step = max(1, int(np.ceil(max(h, w) / 512.0)))
 
-    # 1. Flatten all masks from all sources; drop empty masks
+    # 1. Flatten all masks from all sources; drop empty masks. Precompute small mask and area once.
     raw_candidates: list[dict[str, Any]] = []
     for source_prompt, seg_res in results:
         if seg_res is None or seg_res.masks is None or len(seg_res.masks) == 0:
@@ -96,25 +100,35 @@ def rank_candidates(
                 ys, xs = np.where(mask)
                 box = np.array([xs.min(), ys.min(), xs.max() + 1, ys.max() + 1], dtype=np.float32)
 
+            if step > 1:
+                small_mask = np.ascontiguousarray(mask[::step, ::step])
+            else:
+                small_mask = mask
+            small_area = int(np.count_nonzero(small_mask))
+
             raw_candidates.append({
                 "mask": mask,
                 "box": box,
                 "sam_score": sam_score,
                 "sources": [source_prompt],
+                "small_mask": small_mask,
+                "small_area": small_area,
             })
 
     # Sort descending by sam_score prior to dedupe
     raw_candidates.sort(key=lambda c: c["sam_score"], reverse=True)
 
-    # 2. Dedupe: if mask IoU > 0.85, keep the one with higher SAM score; record all source prompts
+    # 2. Dedupe using precomputed small masks: if mask IoU > 0.85, keep higher score, merge sources
     kept_candidates: list[dict[str, Any]] = []
     for cand in raw_candidates:
-        m = cand["mask"]
+        sm = cand["small_mask"]
+        sm_area = cand["small_area"]
         merged = False
         for kept in kept_candidates:
-            km = kept["mask"]
-            inter = np.count_nonzero(m & km)
-            union = np.count_nonzero(m | km)
+            km = kept["small_mask"]
+            km_area = kept["small_area"]
+            inter = int(np.count_nonzero(sm & km))
+            union = sm_area + km_area - inter
             iou = inter / union if union > 0 else 0.0
             if iou > 0.85:
                 # Merge sources
@@ -126,9 +140,9 @@ def rank_candidates(
         if not merged:
             kept_candidates.append(cand)
 
-    # 3. Rank score
-    box_mask: Optional[np.ndarray] = None
-    box_area: int = 0
+    # 3. Rank score using small masks and small box mask
+    small_box_mask: Optional[np.ndarray] = None
+    small_box_area: int = 0
     if artwork_box_1000 is not None and len(artwork_box_1000) == 4:
         bx1 = max(0, min(w, int(round(artwork_box_1000[0] * w / 1000.0))))
         by1 = max(0, min(h, int(round(artwork_box_1000[1] * h / 1000.0))))
@@ -137,20 +151,24 @@ def rank_candidates(
         if bx2 > bx1 and by2 > by1:
             box_mask = np.zeros((h, w), dtype=bool)
             box_mask[by1:by2, bx1:bx2] = True
-            box_area = np.count_nonzero(box_mask)
+            if step > 1:
+                small_box_mask = np.ascontiguousarray(box_mask[::step, ::step])
+            else:
+                small_box_mask = box_mask
+            small_box_area = int(np.count_nonzero(small_box_mask))
 
     filtered_candidates: list[dict[str, Any]] = []
-    if box_mask is not None and box_area > 0:
+    if small_box_mask is not None and small_box_area > 0:
         for cand in kept_candidates:
-            m = cand["mask"]
-            m_area = np.count_nonzero(m)
-            inter = np.count_nonzero(m & box_mask)
-            inside = inter / m_area if m_area > 0 else 0.0
+            sm = cand["small_mask"]
+            sm_area = cand["small_area"]
+            inter = int(np.count_nonzero(sm & small_box_mask))
+            inside = inter / sm_area if sm_area > 0 else 0.0
             if inside < 0.2:
                 # Drop candidate
                 continue
 
-            coverage = inter / box_area
+            coverage = inter / small_box_area
             rank = cand["sam_score"] * (0.3 + 0.7 * inside) * min(1.0, coverage / 0.15)
             cand["inside"] = inside
             cand["inside_box_ratio"] = inside
@@ -164,30 +182,33 @@ def rank_candidates(
             filtered_candidates.append(cand)
 
     # 4. Union candidate (only when a box is given)
-    if box_mask is not None and box_area > 0:
+    if small_box_mask is not None and small_box_area > 0:
         union_members = [c for c in filtered_candidates if c.get("inside") is not None and c["inside"] >= 0.8]
         if len(union_members) >= 2:
-            union_mask = np.bitwise_or.reduce([c["mask"] for c in union_members])
+            small_union_mask = np.bitwise_or.reduce([c["small_mask"] for c in union_members])
+            small_union_area = int(np.count_nonzero(small_union_mask))
             best_single = max(union_members, key=lambda c: c["rank_score"])
-            u_inter = np.count_nonzero(union_mask & best_single["mask"])
-            u_union = np.count_nonzero(union_mask | best_single["mask"])
+            bsm = best_single["small_mask"]
+            bsm_area = best_single["small_area"]
+            u_inter = int(np.count_nonzero(small_union_mask & bsm))
+            u_union = small_union_area + bsm_area - u_inter
             iou_best = u_inter / u_union if u_union > 0 else 0.0
 
             if iou_best < 0.95:
                 union_sam_score = max(c["sam_score"] for c in union_members)
-                union_m_area = np.count_nonzero(union_mask)
-                union_inter = np.count_nonzero(union_mask & box_mask)
-                union_inside = union_inter / union_m_area if union_m_area > 0 else 0.0
-                union_coverage = union_inter / box_area
+                union_inter = int(np.count_nonzero(small_union_mask & small_box_mask))
+                union_inside = union_inter / small_union_area if small_union_area > 0 else 0.0
+                union_coverage = union_inter / small_box_area
                 union_rank = union_sam_score * (0.3 + 0.7 * union_inside) * min(1.0, union_coverage / 0.15) * 1.05
 
-                ys, xs = np.where(union_mask)
+                full_union_mask = np.bitwise_or.reduce([c["mask"] for c in union_members])
+                ys, xs = np.where(full_union_mask)
                 union_box = np.array(
                     [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)],
                     dtype=np.float32,
                 )
                 filtered_candidates.append({
-                    "mask": union_mask,
+                    "mask": full_union_mask,
                     "box": union_box,
                     "sam_score": union_sam_score,
                     "rank_score": union_rank,
