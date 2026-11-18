@@ -173,6 +173,38 @@ def test_rank_candidates_union_created_for_multipart():
     assert bbox[3] == 75.0  # y_max
 
 
+def test_rank_candidates_union_skipped_when_equals_existing_candidate():
+    """Union candidate is skipped when it equals an existing candidate that is not the best member."""
+    h, w = 100, 100
+    box_1000 = [200, 200, 800, 800]  # pixel box: [20:80, 20:80]
+
+    # Part 1: Top half of artwork [25:50, 30:70], high score 0.95 (best member)
+    m1 = np.zeros((1, h, w), dtype=bool)
+    m1[0, 25:50, 30:70] = True
+
+    # Part 2: Bottom half of artwork [50:75, 30:70], score 0.85
+    m2 = np.zeros((1, h, w), dtype=bool)
+    m2[0, 50:75, 30:70] = True
+
+    # Existing candidate (e.g. from "[box]"): covering [25:75, 30:70], score 0.80 (not the best member)
+    m_box = np.zeros((1, h, w), dtype=bool)
+    m_box[0, 25:75, 30:70] = True
+
+    r1 = ("top_patch", SegResult(masks=m1, boxes_xyxy=np.array([[30, 25, 70, 50]], dtype=np.float32), scores=np.array([0.95], dtype=np.float32)))
+    r2 = ("bottom_patch", SegResult(masks=m2, boxes_xyxy=np.array([[30, 50, 70, 75]], dtype=np.float32), scores=np.array([0.85], dtype=np.float32)))
+    r_box = ("[box]", SegResult(masks=m_box, boxes_xyxy=np.array([[30, 25, 70, 75]], dtype=np.float32), scores=np.array([0.80], dtype=np.float32)))
+
+    ranked = rank_candidates([r1, r2, r_box], image_size=(w, h), artwork_box_1000=box_1000)
+
+    # Union mask would be [25:75, 30:70], which has IoU 1.0 with r_box.
+    # Therefore, union candidate must NOT be created.
+    for s in ranked.sources:
+        assert s != ["[union]"]
+
+    # All three distinct candidates are kept
+    assert len(ranked.rank_scores) == 3
+
+
 def test_rank_candidates_no_union_without_box_and_sam_ordering():
     """Without artwork_box, no union is created and candidates are ordered by SAM score."""
     h, w = 100, 100

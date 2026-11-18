@@ -187,14 +187,20 @@ def rank_candidates(
         if len(union_members) >= 2:
             small_union_mask = np.bitwise_or.reduce([c["small_mask"] for c in union_members])
             small_union_area = int(np.count_nonzero(small_union_mask))
-            best_single = max(union_members, key=lambda c: c["rank_score"])
-            bsm = best_single["small_mask"]
-            bsm_area = best_single["small_area"]
-            u_inter = int(np.count_nonzero(small_union_mask & bsm))
-            u_union = small_union_area + bsm_area - u_inter
-            iou_best = u_inter / u_union if u_union > 0 else 0.0
 
-            if iou_best < 0.95:
+            # Only create union if IoU is < 0.95 against EVERY kept candidate (not only the best member)
+            is_redundant = False
+            for cand in kept_candidates:
+                km = cand["small_mask"]
+                km_area = cand["small_area"]
+                u_inter = int(np.count_nonzero(small_union_mask & km))
+                u_union = small_union_area + km_area - u_inter
+                iou = u_inter / u_union if u_union > 0 else 0.0
+                if iou >= 0.95:
+                    is_redundant = True
+                    break
+
+            if not is_redundant:
                 union_sam_score = max(c["sam_score"] for c in union_members)
                 union_inter = int(np.count_nonzero(small_union_mask & small_box_mask))
                 union_inside = union_inter / small_union_area if small_union_area > 0 else 0.0
