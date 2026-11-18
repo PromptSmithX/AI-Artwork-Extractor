@@ -33,6 +33,7 @@ describe('useAppStore', () => {
       scopePreference: 'auto',
       confidenceThreshold: 0.35,
       suggestion: null,
+      assistantBox: null,
       suggestStatus: 'idle',
       suggestError: null,
       result: null,
@@ -47,6 +48,7 @@ describe('useAppStore', () => {
       health: vi.fn(),
       suggestPrompt: vi.fn(),
       segment: vi.fn(),
+      segmentAuto: vi.fn(),
     }
     setApiClientFactory(() => mockApiClient as ApiClient)
   })
@@ -165,6 +167,7 @@ describe('useAppStore', () => {
           naturalHeight: 100,
         },
         box: { x1: 0, y1: 0, x2: 10, y2: 10 },
+        assistantBox: [100, 200, 300, 400],
       })
 
       useAppStore.getState().clearImage()
@@ -172,6 +175,7 @@ describe('useAppStore', () => {
       expect(revokeSpy).toHaveBeenCalledWith('blob:test-url')
       expect(useAppStore.getState().image).toBeNull()
       expect(useAppStore.getState().box).toBeNull()
+      expect(useAppStore.getState().assistantBox).toBeNull()
     })
   })
 
@@ -269,6 +273,26 @@ describe('useAppStore', () => {
       expect(useAppStore.getState().prompt).toBe('my custom dragon prompt')
     })
 
+    it('sets assistantBox when artwork_box is present in suggestion', async () => {
+      const suggestion: PromptSuggestion = {
+        target_description: 'patch',
+        scope: 'entire_patch',
+        sam_prompt: 'patch',
+        alternative_prompts: [],
+        location_hint: '',
+        needs_clarification: false,
+        clarification_question: '',
+        reason: 'test',
+        artwork_box: [100, 150, 400, 450],
+      }
+      vi.mocked(mockApiClient.suggestPrompt!).mockResolvedValue(suggestion)
+      useAppStore.setState({
+        image: { file: new File([''], 't.png', { type: 'image/png' }), url: 'blob:t', naturalWidth: 10, naturalHeight: 10 },
+      })
+      await useAppStore.getState().askAssistant()
+      expect(useAppStore.getState().assistantBox).toEqual([100, 150, 400, 450])
+    })
+
     it('usePrompt sets prompt only and never triggers segmentation', () => {
       useAppStore.getState().usePrompt('alternative prompt')
       expect(useAppStore.getState().prompt).toBe('alternative prompt')
@@ -284,19 +308,43 @@ describe('useAppStore', () => {
       naturalHeight: 600,
     }
 
+    const mockCandidate1: CandidateAssets = {
+      meta: {
+        id: 10,
+        score: 0.95,
+        bbox_xyxy_px: [100, 100, 300, 300],
+        mask_area_px: 40000,
+        files: {},
+      },
+      urls: {},
+      blobs: {},
+    }
+
+    const mockCandidate2: CandidateAssets = {
+      meta: {
+        id: 20,
+        score: 0.88,
+        bbox_xyxy_px: [150, 150, 250, 250],
+        mask_area_px: 20000,
+        files: {},
+      },
+      urls: {},
+      blobs: {},
+    }
+
     const mockResult: SegmentResult = {
       metadata: {
         prompt: 'embroidered patch',
-        mode: 'text',
+        mode: 'auto',
         bbox_input: null,
         image_size: [800, 600],
         confidence_threshold: 0.35,
         crop_padding_px: 16,
         elapsed_ms: 50,
-        num_candidates: 1,
-        candidates: [],
+        num_candidates: 2,
+        candidates: [mockCandidate1.meta, mockCandidate2.meta],
       },
-      candidates: [],
+      candidates: [mockCandidate1, mockCandidate2],
       zipBlob: new Blob(['']),
       dispose: vi.fn(),
     }
@@ -307,10 +355,44 @@ describe('useAppStore', () => {
         mode: 'box',
         prompt: 'old-prompt',
       })
-      vi.mocked(mockApiClient.segment!).mockResolvedValue(mockResult)
+      vi.mocked(mockApiClient.segmentAuto!).mockResolvedValue(mockResult)
     })
 
-    it('runs segmentation exactly once with suggested prompt and mode text', async () => {
+    it('runs assistant once and segmentAuto once with deduped prompts (max 4) and box, auto-selecting first candidate', async () => {
+      const suggestion: PromptSuggestion = {
+        target_description: 'Embroidered patch',
+        scope: 'entire_patch',
+        sam_prompt: 'embroidered patch',
+        alternative_prompts: ['patch', 'embroidered patch', 'badge', 'logo', 'crest'],
+        location_hint: '',
+        needs_clarification: false,
+        clarification_question: '',
+        reason: 'clear patch',
+        artwork_box: [100, 200, 300, 400],
+      }
+      vi.mocked(mockApiClient.suggestPrompt!).mockResolvedValue(suggestion)
+
+      await useAppStore.getState().autoExtract()
+
+      expect(useAppStore.getState().mode).toBe('text')
+      expect(useAppStore.getState().prompt).toBe('embroidered patch')
+      expect(useAppStore.getState().assistantBox).toEqual([100, 200, 300, 400])
+
+      expect(mockApiClient.suggestPrompt).toHaveBeenCalledTimes(1)
+      expect(mockApiClient.segment).not.toHaveBeenCalled()
+      expect(mockApiClient.segmentAuto).toHaveBeenCalledTimes(1)
+      expect(mockApiClient.segmentAuto).toHaveBeenCalledWith(
+        expect.objectContaining({
+          prompts: ['embroidered patch', 'patch', 'badge', 'logo'],
+          artworkBox: [100, 200, 300, 400],
+        }),
+        expect.any(AbortSignal),
+      )
+      // Automatically selects the FIRST candidate
+      expect(useAppStore.getState().selectedCandidateId).toBe(10)
+    })
+
+    it('with null box segmentAuto is called without artwork_box', async () => {
       const suggestion: PromptSuggestion = {
         target_description: 'Embroidered patch',
         scope: 'entire_patch',
@@ -320,21 +402,52 @@ describe('useAppStore', () => {
         needs_clarification: false,
         clarification_question: '',
         reason: 'clear patch',
+        artwork_box: null,
       }
       vi.mocked(mockApiClient.suggestPrompt!).mockResolvedValue(suggestion)
 
       await useAppStore.getState().autoExtract()
 
-      expect(useAppStore.getState().mode).toBe('text')
-      expect(useAppStore.getState().prompt).toBe('embroidered patch')
-      expect(mockApiClient.segment).toHaveBeenCalledTimes(1)
-      expect(mockApiClient.segment).toHaveBeenCalledWith(
-        expect.objectContaining({
-          mode: 'text',
+      expect(mockApiClient.segmentAuto).toHaveBeenCalledTimes(1)
+      const callArg = vi.mocked(mockApiClient.segmentAuto!).mock.calls[0][0]
+      expect(callArg.artworkBox).toBeUndefined()
+    })
+
+    it('leaves nothing selected when result has 0 candidates', async () => {
+      const emptyResult: SegmentResult = {
+        metadata: {
           prompt: 'embroidered patch',
-        }),
-        expect.any(AbortSignal),
-      )
+          mode: 'auto',
+          bbox_input: null,
+          image_size: [800, 600],
+          confidence_threshold: 0.35,
+          crop_padding_px: 16,
+          elapsed_ms: 50,
+          num_candidates: 0,
+          candidates: [],
+        },
+        candidates: [],
+        zipBlob: new Blob(['']),
+        dispose: vi.fn(),
+      }
+      vi.mocked(mockApiClient.segmentAuto!).mockResolvedValue(emptyResult)
+
+      const suggestion: PromptSuggestion = {
+        target_description: 'Embroidered patch',
+        scope: 'entire_patch',
+        sam_prompt: 'embroidered patch',
+        alternative_prompts: [],
+        location_hint: '',
+        needs_clarification: false,
+        clarification_question: '',
+        reason: 'clear patch',
+      }
+      vi.mocked(mockApiClient.suggestPrompt!).mockResolvedValue(suggestion)
+
+      await useAppStore.getState().autoExtract()
+
+      expect(mockApiClient.segmentAuto).toHaveBeenCalledTimes(1)
+      expect(useAppStore.getState().selectedCandidateId).toBeNull()
     })
 
     it('does not run segmentation when needs_clarification is true', async () => {
@@ -352,6 +465,7 @@ describe('useAppStore', () => {
 
       await useAppStore.getState().autoExtract()
 
+      expect(mockApiClient.segmentAuto).not.toHaveBeenCalled()
       expect(mockApiClient.segment).not.toHaveBeenCalled()
       expect(useAppStore.getState().suggestion).toEqual(suggestion)
     })
@@ -371,6 +485,7 @@ describe('useAppStore', () => {
 
       await useAppStore.getState().autoExtract()
 
+      expect(mockApiClient.segmentAuto).not.toHaveBeenCalled()
       expect(mockApiClient.segment).not.toHaveBeenCalled()
     })
 
@@ -381,6 +496,7 @@ describe('useAppStore', () => {
 
       await useAppStore.getState().autoExtract()
 
+      expect(mockApiClient.segmentAuto).not.toHaveBeenCalled()
       expect(mockApiClient.segment).not.toHaveBeenCalled()
       expect(useAppStore.getState().suggestStatus).toBe('error')
     })
@@ -390,12 +506,14 @@ describe('useAppStore', () => {
       useAppStore.setState({ suggestStatus: 'loading' })
       await useAppStore.getState().autoExtract()
       expect(mockApiClient.suggestPrompt).not.toHaveBeenCalled()
+      expect(mockApiClient.segmentAuto).not.toHaveBeenCalled()
       expect(mockApiClient.segment).not.toHaveBeenCalled()
 
       // 2. While segmentStatus is loading
       useAppStore.setState({ suggestStatus: 'idle', segmentStatus: 'loading' })
       await useAppStore.getState().autoExtract()
       expect(mockApiClient.suggestPrompt).not.toHaveBeenCalled()
+      expect(mockApiClient.segmentAuto).not.toHaveBeenCalled()
       expect(mockApiClient.segment).not.toHaveBeenCalled()
     })
   })

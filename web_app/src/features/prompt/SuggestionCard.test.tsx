@@ -33,4 +33,26 @@ describe('SuggestionCard', () => {
       screen.getByText('Prompt hiện tại được giữ nguyên — bấm ★ để dùng gợi ý'),
     ).toBeInTheDocument()
   })
+
+  it('shows "AI đã khoanh vùng artwork" note when artwork_box exists', () => {
+    useAppStore.setState({
+      suggestion: {
+        ...SAMPLE_SUGGESTION,
+        artwork_box: [100, 200, 500, 600],
+      },
+    })
+    render(<SuggestionCard />)
+    expect(screen.getByText('AI đã khoanh vùng artwork')).toBeInTheDocument()
+  })
+
+  it('does not show artwork box note when artwork_box is null or omitted', () => {
+    useAppStore.setState({
+      suggestion: {
+        ...SAMPLE_SUGGESTION,
+        artwork_box: null,
+      },
+    })
+    render(<SuggestionCard />)
+    expect(screen.queryByText('AI đã khoanh vùng artwork')).not.toBeInTheDocument()
+  })
 })

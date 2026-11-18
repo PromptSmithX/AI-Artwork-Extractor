@@ -1,4 +1,5 @@
 export * from './CanvasArea'
 export * from './SvgBoxOverlay'
+export * from './SvgAssistantBoxOverlay'
 export * from './ZoomControls'
 export * from './geometrySafe'

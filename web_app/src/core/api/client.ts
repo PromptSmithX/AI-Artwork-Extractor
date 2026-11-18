@@ -12,6 +12,7 @@ import type {
   MatteRequest,
   MatteResult,
   PromptSuggestion,
+  SegmentAutoRequest,
   SegmentRequest,
   SegmentResult,
   SuggestRequest,
@@ -21,6 +22,7 @@ export interface ApiClient {
   health(signal?: AbortSignal): Promise<HealthResponse>
   suggestPrompt(req: SuggestRequest, signal?: AbortSignal): Promise<PromptSuggestion>
   segment(req: SegmentRequest, signal?: AbortSignal): Promise<SegmentResult>
+  segmentAuto(req: SegmentAutoRequest, signal?: AbortSignal): Promise<SegmentResult>
   postprocessMatte(req: MatteRequest, signal?: AbortSignal): Promise<MatteResult>
   postprocessDewarp(req: DewarpRequest, signal?: AbortSignal): Promise<DewarpResult>
 }
@@ -252,6 +254,43 @@ export function createApiClient(config: ConnectionConfig): ApiClient {
       }
       if (req.bbox !== undefined && req.bbox !== null) {
         formData.append('bbox', JSON.stringify(req.bbox))
+      }
+      if (req.confidenceThreshold !== undefined && req.confidenceThreshold !== null) {
+        formData.append('confidence_threshold', String(req.confidenceThreshold))
+      }
+      if (req.exportProfile !== undefined && req.exportProfile !== null) {
+        formData.append('export_profile', req.exportProfile)
+      }
+
+      const headers: Record<string, string> = {}
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`
+      }
+
+      return executeFetch<SegmentResult>(
+        'segment',
+        url,
+        {
+          method: 'POST',
+          headers,
+          body: formData,
+        },
+        signal,
+        async (res: Response) => {
+          const blob = await res.blob()
+          return parseSegmentZip(blob)
+        },
+      )
+    },
+
+    async segmentAuto(req: SegmentAutoRequest, signal?: AbortSignal): Promise<SegmentResult> {
+      const url = `${baseUrl}/api/v1/segment/auto`
+      const formData = new FormData()
+      formData.append('image', req.image, req.filename)
+      formData.append('prompts', JSON.stringify(req.prompts))
+
+      if (req.artworkBox !== undefined && req.artworkBox !== null) {
+        formData.append('artwork_box', JSON.stringify(req.artworkBox))
       }
       if (req.confidenceThreshold !== undefined && req.confidenceThreshold !== null) {
         formData.append('confidence_threshold', String(req.confidenceThreshold))

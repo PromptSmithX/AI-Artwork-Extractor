@@ -19,6 +19,8 @@ export interface PromptSuggestion {
   needs_clarification: boolean
   clarification_question: string
   reason: string
+  /** [x1, y1, x2, y2] relative to image 0..1000. */
+  artwork_box?: [number, number, number, number] | number[] | null
 }
 
 export interface HealthResponse {
@@ -47,11 +49,20 @@ export interface CandidateMeta {
   crop_box_xyxy_px?: [number, number, number, number] | null
   /** Relative file names inside result/ (cutout_crop absent when mask empty). */
   files: Partial<Record<CandidateFileKey, string>>
+  rank_score?: number | null
+  sources?: string[] | null
+  inside_box_ratio?: number | null
+}
+
+export interface AutoSegmentMetadata {
+  prompts: string[]
+  artwork_box?: [number, number, number, number] | number[] | null
+  box_cxcywh_norm?: [number, number, number, number] | number[] | null
 }
 
 export interface SegmentMetadata {
   prompt: string
-  mode: Mode
+  mode: Mode | 'auto'
   /** Normalized [cx, cy, w, h] as sent, or null for text mode. */
   bbox_input: [number, number, number, number] | null
   /** [width, height] */
@@ -65,6 +76,7 @@ export interface SegmentMetadata {
   num_candidates: number
   num_candidates_total?: number | null
   candidates: CandidateMeta[]
+  auto?: AutoSegmentMetadata | Record<string, unknown> | null
 }
 
 /** One candidate after ZIP parsing: object URLs + blobs for download. */
@@ -91,6 +103,17 @@ export interface SegmentRequest {
   prompt?: string
   /** Normalized [cx, cy, w, h]; required for box / text_box. */
   bbox?: [number, number, number, number]
+  confidenceThreshold?: number
+  /** Default 'lean' (server default). */
+  exportProfile?: ExportProfile
+}
+
+export interface SegmentAutoRequest {
+  image: Blob
+  filename: string
+  prompts: string[]
+  /** Optional [x1, y1, x2, y2] relative to image 0..1000. */
+  artworkBox?: [number, number, number, number] | number[] | null
   confidenceThreshold?: number
   /** Default 'lean' (server default). */
   exportProfile?: ExportProfile

@@ -24,6 +24,7 @@ import type {
   PromptSuggestion,
   RefineParams,
   ScopePreference,
+  SegmentAutoRequest,
   SegmentResult,
 } from '../core/types'
 import { isConvexQuad, orderQuadClockwise, rotateQuadStart } from '../features/postprocess/quadOrder'
@@ -132,6 +133,7 @@ export interface AppState {
 
   // assistant
   suggestion: PromptSuggestion | null
+  assistantBox: [number, number, number, number] | number[] | null
   suggestStatus: RequestStatus
   suggestError: ApiError | null
 
@@ -264,6 +266,92 @@ let activeAbortController: AbortController | null = null
 let flattenAbortController: AbortController | null = null
 let flattenRequestId = 0
 
+async function executeSegmentation(
+  set: (partial: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void,
+  get: () => AppState,
+  runFn: (signal: AbortSignal) => Promise<SegmentResult>,
+): Promise<SegmentResult | null> {
+  const prevResult = get().result
+  if (prevResult) {
+    prevResult.dispose()
+  }
+  const prevPostprocess = get().postprocess
+  prevPostprocess?.refinePreview?.dispose()
+  prevPostprocess?.refined?.dispose()
+  prevPostprocess?.flattenPreview?.dispose()
+  prevPostprocess?.flattened?.dispose()
+
+  if (flattenAbortController) {
+    flattenAbortController.abort()
+    flattenAbortController = null
+  }
+
+  const preserved = {
+    refineEnabled: prevPostprocess.refineEnabled,
+    flattenEnabled: prevPostprocess.flattenEnabled,
+    flattenMode: prevPostprocess.flattenMode,
+    refineParams: { ...prevPostprocess.refineParams },
+  }
+
+  if (activeAbortController) {
+    activeAbortController.abort()
+  }
+  const controller = new AbortController()
+  activeAbortController = controller
+
+  set({
+    result: null,
+    segmentStatus: 'loading',
+    segmentError: null,
+    segmentStartedAt: Date.now(),
+    selectedCandidateId: null,
+    postprocess: createDefaultPostprocess(null, preserved),
+  })
+
+  try {
+    const res = await runFn(controller.signal)
+
+    if (activeAbortController === controller) {
+      activeAbortController = null
+      set({
+        result: res,
+        segmentStatus: 'success',
+        segmentError: null,
+        segmentStartedAt: null,
+        selectedCandidateId: null,
+      })
+      return res
+    } else {
+      res.dispose()
+      return null
+    }
+  } catch (err: unknown) {
+    const wasAborted =
+      controller.signal.aborted || (err as Error)?.name === 'AbortError'
+
+    if (activeAbortController === controller) {
+      activeAbortController = null
+    }
+
+    if (wasAborted) {
+      // User cancel: return to idle without error
+      set({
+        segmentStatus: 'idle',
+        segmentError: null,
+        segmentStartedAt: null,
+      })
+      return null
+    }
+
+    set({
+      segmentStatus: 'error',
+      segmentError: err instanceof ApiError ? err : new ApiError('server', null, String(err)),
+      segmentStartedAt: null,
+    })
+    return null
+  }
+}
+
 export const useAppStore = create<AppState>()((set, get) => ({
   connection: loadConnectionConfig(),
   health: null,
@@ -281,6 +369,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
   confidenceThreshold: 0.35,
 
   suggestion: null,
+  assistantBox: null,
   suggestStatus: 'idle',
   suggestError: null,
 
@@ -372,6 +461,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       imageError: null,
       box: null,
       suggestion: null,
+      assistantBox: null,
       suggestStatus: 'idle',
       suggestError: null,
       result: null,
@@ -410,6 +500,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       imageError: null,
       box: null,
       suggestion: null,
+      assistantBox: null,
       suggestStatus: 'idle',
       suggestError: null,
       result: null,
@@ -472,6 +563,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
 
       set({
         suggestion: res,
+        assistantBox: res.artwork_box ?? null,
         suggestStatus: 'success',
         suggestError: null,
         prompt: shouldUpdatePrompt ? res.sam_prompt : prompt,
@@ -499,15 +591,47 @@ export const useAppStore = create<AppState>()((set, get) => ({
 
     await get().askAssistant()
 
-    const { suggestStatus: newStatus, suggestion } = get()
-    if (newStatus !== 'success' || !suggestion) {
+    const { suggestStatus: newStatus, suggestion, image: currentImage, connection, confidenceThreshold } = get()
+    if (newStatus !== 'success' || !suggestion || !currentImage) {
       return
     }
 
     const trimmedSamPrompt = (suggestion.sam_prompt || '').trim()
-    if (trimmedSamPrompt && !suggestion.needs_clarification) {
-      set({ mode: 'text', prompt: suggestion.sam_prompt })
-      await get().runSegmentation()
+    if (!trimmedSamPrompt || suggestion.needs_clarification) {
+      return
+    }
+
+    set({ mode: 'text', prompt: suggestion.sam_prompt })
+
+    const rawPrompts = [suggestion.sam_prompt, ...(suggestion.alternative_prompts || [])]
+    const dedupedPrompts: string[] = []
+    for (const p of rawPrompts) {
+      const t = (p || '').trim()
+      if (t && !dedupedPrompts.includes(t)) {
+        dedupedPrompts.push(t)
+      }
+    }
+    const finalPrompts = dedupedPrompts.slice(0, 4)
+
+    const box = suggestion.artwork_box && suggestion.artwork_box.length === 4 ? suggestion.artwork_box : null
+
+    const autoReq: SegmentAutoRequest = {
+      image: currentImage.file,
+      filename: currentImage.file.name,
+      prompts: finalPrompts,
+      confidenceThreshold,
+    }
+    if (box) {
+      autoReq.artworkBox = box
+    }
+
+    const res = await executeSegmentation(set, get, async (signal) => {
+      const client = getApiClient(connection)
+      return client.segmentAuto(autoReq, signal)
+    })
+
+    if (res && res.candidates.length > 0) {
+      get().selectCandidate(res.candidates[0].meta.id)
     }
   },
 
@@ -516,7 +640,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   runSegmentation: async () => {
-    const { image, mode, prompt, box, confidenceThreshold, connection, result: prevResult } = get()
+    const { image, mode, prompt, box, confidenceThreshold, connection } = get()
 
     if (!image) {
       const err = new ApiError('validation', 422, 'Cannot run segmentation without an image.')
@@ -552,45 +676,9 @@ export const useAppStore = create<AppState>()((set, get) => ({
       }
     }
 
-    if (prevResult) {
-      prevResult.dispose()
-    }
-    const prevPostprocess = get().postprocess
-    prevPostprocess?.refinePreview?.dispose()
-    prevPostprocess?.refined?.dispose()
-    prevPostprocess?.flattenPreview?.dispose()
-    prevPostprocess?.flattened?.dispose()
-
-    if (flattenAbortController) {
-      flattenAbortController.abort()
-      flattenAbortController = null
-    }
-
-    const preserved = {
-      refineEnabled: prevPostprocess.refineEnabled,
-      flattenEnabled: prevPostprocess.flattenEnabled,
-      flattenMode: prevPostprocess.flattenMode,
-      refineParams: { ...prevPostprocess.refineParams },
-    }
-
-    if (activeAbortController) {
-      activeAbortController.abort()
-    }
-    const controller = new AbortController()
-    activeAbortController = controller
-
-    set({
-      result: null,
-      segmentStatus: 'loading',
-      segmentError: null,
-      segmentStartedAt: Date.now(),
-      selectedCandidateId: null,
-      postprocess: createDefaultPostprocess(null, preserved),
-    })
-
-    try {
+    await executeSegmentation(set, get, async (signal) => {
       const client = getApiClient(connection)
-      const res = await client.segment(
+      return client.segment(
         {
           image: image.file,
           filename: image.file.name,
@@ -599,45 +687,9 @@ export const useAppStore = create<AppState>()((set, get) => ({
           bbox: normBbox,
           confidenceThreshold,
         },
-        controller.signal,
+        signal,
       )
-
-      if (activeAbortController === controller) {
-        activeAbortController = null
-        set({
-          result: res,
-          segmentStatus: 'success',
-          segmentError: null,
-          segmentStartedAt: null,
-          selectedCandidateId: null,
-        })
-      } else {
-        res.dispose()
-      }
-    } catch (err: unknown) {
-      const wasAborted =
-        controller.signal.aborted || (err as Error)?.name === 'AbortError'
-
-      if (activeAbortController === controller) {
-        activeAbortController = null
-      }
-
-      if (wasAborted) {
-        // User cancel: return to idle without error
-        set({
-          segmentStatus: 'idle',
-          segmentError: null,
-          segmentStartedAt: null,
-        })
-        return
-      }
-
-      set({
-        segmentStatus: 'error',
-        segmentError: err instanceof ApiError ? err : new ApiError('server', null, String(err)),
-        segmentStartedAt: null,
-      })
-    }
+    })
   },
 
   cancelSegmentation: () => {

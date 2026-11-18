@@ -180,6 +180,103 @@ describe('createApiClient', () => {
     expect(formData.get('export_profile')).toBe('lean')
   })
 
+  it('segmentAuto() sends Bearer token, correct FormData, and calls parseSegmentZip', async () => {
+    const mockResult: SegmentResult = {
+      metadata: {
+        prompt: 'patch, flower',
+        mode: 'auto',
+        bbox_input: null,
+        image_size: [100, 100],
+        confidence_threshold: 0.4,
+        crop_padding_px: 12,
+        elapsed_ms: 100,
+        num_candidates: 1,
+        candidates: [],
+      },
+      candidates: [],
+      zipBlob: new Blob(['fake-zip']),
+      dispose: vi.fn(),
+    }
+    vi.spyOn(zipParser, 'parseSegmentZip').mockResolvedValue(mockResult)
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(new Blob(['fake-zip'], { type: 'application/zip' }), {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      }),
+    )
+    globalThis.fetch = fetchMock
+
+    const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'secret-123', timeoutMs: 5000 })
+    const dummyBlob = new Blob(['img'], { type: 'image/jpeg' })
+
+    const res = await client.segmentAuto({
+      image: dummyBlob,
+      filename: 'test.jpg',
+      prompts: ['patch', 'flower'],
+      artworkBox: [100, 200, 300, 400],
+      confidenceThreshold: 0.4,
+      exportProfile: 'full',
+    })
+
+    expect(res).toBe(mockResult)
+
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('http://localhost:8000/api/v1/segment/auto')
+    expect(init.method).toBe('POST')
+    expect(init.headers).toEqual({ Authorization: 'Bearer secret-123' })
+
+    const formData = init.body as FormData
+    expect(formData.get('image')).toBeInstanceOf(Blob)
+    expect(formData.get('prompts')).toBe(JSON.stringify(['patch', 'flower']))
+    expect(formData.get('artwork_box')).toBe(JSON.stringify([100, 200, 300, 400]))
+    expect(formData.get('confidence_threshold')).toBe('0.4')
+    expect(formData.get('export_profile')).toBe('full')
+  })
+
+  it('segmentAuto() omits artwork_box when null or undefined', async () => {
+    const mockResult: SegmentResult = {
+      metadata: {
+        prompt: 'patch',
+        mode: 'auto',
+        bbox_input: null,
+        image_size: [100, 100],
+        confidence_threshold: 0.35,
+        crop_padding_px: 12,
+        elapsed_ms: 100,
+        num_candidates: 0,
+        candidates: [],
+      },
+      candidates: [],
+      zipBlob: new Blob(['fake-zip']),
+      dispose: vi.fn(),
+    }
+    vi.spyOn(zipParser, 'parseSegmentZip').mockResolvedValue(mockResult)
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(new Blob(['fake-zip'], { type: 'application/zip' }), {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      }),
+    )
+    globalThis.fetch = fetchMock
+
+    const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'secret-123', timeoutMs: 5000 })
+    const dummyBlob = new Blob(['img'], { type: 'image/jpeg' })
+
+    await client.segmentAuto({
+      image: dummyBlob,
+      filename: 'test.jpg',
+      prompts: ['patch'],
+      artworkBox: null,
+    })
+
+    const [, init] = fetchMock.mock.calls[0]
+    const formData = init.body as FormData
+    expect(formData.get('prompts')).toBe(JSON.stringify(['patch']))
+    expect(formData.get('artwork_box')).toBeNull()
+  })
+
   describe('status code and error mappings', () => {
     const setupResponse = (status: number, body: string, headers: Record<string, string> = {}) => {
       globalThis.fetch = vi.fn().mockImplementation(() =>
@@ -260,6 +357,15 @@ describe('createApiClient', () => {
       const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'token', timeoutMs: 5000 })
 
       await expect(client.segment({ image: new Blob(), filename: 'a.png', mode: 'text', prompt: 'cat' })).rejects.toSatisfy(
+        (err: ApiError) => err.kind === 'sam_unavailable' && err.status === 503,
+      )
+    })
+
+    it('maps 503 on segmentAuto to sam_unavailable', async () => {
+      setupResponse(503, JSON.stringify({ detail: 'SAM 3 not loaded' }))
+      const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'token', timeoutMs: 5000 })
+
+      await expect(client.segmentAuto({ image: new Blob(), filename: 'a.png', prompts: ['cat'] })).rejects.toSatisfy(
         (err: ApiError) => err.kind === 'sam_unavailable' && err.status === 503,
       )
     })
