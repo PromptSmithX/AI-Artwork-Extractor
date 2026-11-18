@@ -623,3 +623,135 @@ def test_extract_top1_corrupted_zip():
         metrics = extract_top1_from_zip(b"not a valid zip", out_path)
         assert "Bad ZIP" in metrics.error
 
+
+def test_run_evaluation_with_scope(tmp_path: Path):
+    """Evaluation extracts scope from assistant, sends it to b_box and c_multi, and includes in CSV/HTML."""
+    images_dir = tmp_path / "images"
+    out_dir = tmp_path / "out"
+    _create_dummy_image(images_dir / "cap.png")
+
+    session = MockSession()
+    session.assistant_suggestion = {
+        "sam_prompt": "embroidered patch",
+        "alternative_prompts": ["patch"],
+        "artwork_box": [150, 150, 850, 850],
+        "needs_clarification": False,
+        "scope": "inner_artwork",
+    }
+
+    results = run_evaluation(
+        base_url="http://fake-colab-tunnel.internal",
+        token=SECRET_TOKEN,
+        images_dir=images_dir,
+        out_dir=out_dir,
+        session=session,
+    )
+
+    assert len(results) == 1
+    assert results[0].scope == "inner_artwork"
+
+    # Verify b_box and c_multi calls include scope
+    auto_calls = [c for c in session.calls if c["url"].endswith("/api/v1/segment/auto")]
+    assert len(auto_calls) == 2
+    for c in auto_calls:
+        assert c["data"].get("scope") == "inner_artwork"
+
+    # Verify CSV has scope
+    with open(out_dir / "results.csv", mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+        assert len(rows) == 1
+        assert rows[0]["scope"] == "inner_artwork"
+
+    # Verify HTML contact sheet has scope
+    html_text = (out_dir / "index.html").read_text(encoding="utf-8")
+    assert "inner_artwork" in html_text
+
+
+def test_run_evaluation_reuse_results(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    """--reuse-results: assistant endpoint never called, configs use reused prompts/box/scope, missing images skipped."""
+    images_dir = tmp_path / "images"
+    out_dir = tmp_path / "out"
+    _create_dummy_image(images_dir / "item1.png")
+    _create_dummy_image(images_dir / "missing_from_csv.png")
+
+    # Create previous results.csv containing only item1.png
+    prev_csv_path = tmp_path / "previous_results.csv"
+    with open(prev_csv_path, mode="w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
+        writer.writeheader()
+        writer.writerow({
+            "image": "item1.png",
+            "sam_prompt": "reused emblem",
+            "alternative_prompts": json.dumps(["crest", "shield"]),
+            "artwork_box": json.dumps([220, 220, 780, 780]),
+            "needs_clarification": "False",
+            "scope": "individual_decoration",
+            "a_text_num_candidates": "2",
+            "a_text_top1_score": "0.95",
+            "a_text_top1_rank_score": "",
+            "a_text_top1_sources": "reused emblem",
+            "a_text_elapsed_ms": "30",
+            "a_text_error": "",
+            "b_box_num_candidates": "2",
+            "b_box_top1_score": "0.95",
+            "b_box_top1_rank_score": "0.95",
+            "b_box_top1_sources": "reused emblem",
+            "b_box_elapsed_ms": "35",
+            "b_box_error": "",
+            "c_multi_num_candidates": "2",
+            "c_multi_top1_score": "0.95",
+            "c_multi_top1_rank_score": "0.95",
+            "c_multi_top1_sources": "reused emblem",
+            "c_multi_elapsed_ms": "40",
+            "c_multi_error": "",
+            "a_ok": "",
+            "b_ok": "",
+            "c_ok": "",
+        })
+
+    session = MockSession()
+    # If assistant is called, fail the test immediately by putting a non-200 queue or check call count
+    import logging
+    with caplog.at_level(logging.INFO):
+        results = run_evaluation(
+            base_url="http://fake-colab-tunnel.internal",
+            token=SECRET_TOKEN,
+            images_dir=images_dir,
+            out_dir=out_dir,
+            session=session,
+            reuse_results=prev_csv_path,
+        )
+
+    # 1. Assert assistant was NEVER called
+    assistant_calls = [c for c in session.calls if "assistant" in c["url"]]
+    assert len(assistant_calls) == 0
+
+    # 2. Missing image 'missing_from_csv.png' was skipped with a log line
+    assert any("missing_from_csv.png" in record.message and "missing" in record.message for record in caplog.records)
+    # Only item1.png was evaluated
+    assert len(results) == 1
+    assert results[0].image_name == "item1.png"
+
+    # 3. Reused prompt, box, and scope were used in SAM calls
+    a_call = next(c for c in session.calls if c["url"].endswith("/api/v1/segment"))
+    assert a_call["data"]["prompt"] == "reused emblem"
+
+    auto_calls = [c for c in session.calls if c["url"].endswith("/api/v1/segment/auto")]
+    assert len(auto_calls) == 2
+    for c in auto_calls:
+        assert json.loads(c["data"]["artwork_box"]) == [220, 220, 780, 780]
+        assert c["data"]["scope"] == "individual_decoration"
+
+    # 4. Results CSV and HTML contain item1 with reused scope
+    with open(out_dir / "results.csv", mode="r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+        assert len(rows) == 1
+        assert rows[0]["image"] == "item1.png"
+        assert rows[0]["sam_prompt"] == "reused emblem"
+        assert rows[0]["scope"] == "individual_decoration"
+
+    html_text = (out_dir / "index.html").read_text(encoding="utf-8")
+    assert "individual_decoration" in html_text
+    assert "reused emblem" in html_text
+

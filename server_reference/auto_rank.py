@@ -61,6 +61,7 @@ class RankedCandidates:
     rank_scores: np.ndarray  # float32 [N]
     sources: list[list[str]]  # length N, source prompt strings
     inside_box_ratios: list[Optional[float]]  # length N
+    fill_ratios: list[Optional[float]]  # length N
 
 
 def rank_candidates(
@@ -68,6 +69,7 @@ def rank_candidates(
     image_size: tuple[int, int] | list[int],
     artwork_box_1000: Optional[list[int] | tuple[int, ...]] = None,
     max_candidates: int = 12,
+    scope: Optional[str] = None,
 ) -> RankedCandidates:
     """Deduplicate, rank, and optionally merge candidates from multiple prompt inferences.
 
@@ -79,6 +81,7 @@ def rank_candidates(
         image_size: (width, height) of the image.
         artwork_box_1000: Optional [x1, y1, x2, y2] in 0..1000 relative coordinates.
         max_candidates: Maximum number of candidates to return.
+        scope: Optional scope ("entire_patch", "inner_artwork", "individual_decoration", "unknown").
     """
     w, h = int(image_size[0]), int(image_size[1])
     step = max(1, int(np.ceil(max(h, w) / 512.0)))
@@ -140,6 +143,9 @@ def rank_candidates(
         if not merged:
             kept_candidates.append(cand)
 
+    for cand in kept_candidates:
+        cand["is_text"] = any(s not in ("[box]", "[union]") for s in cand["sources"])
+
     # 3. Rank score using small masks and small box mask
     small_box_mask: Optional[np.ndarray] = None
     small_box_area: int = 0
@@ -168,60 +174,114 @@ def rank_candidates(
                 # Drop candidate
                 continue
 
-            coverage = inter / small_box_area
-            rank = cand["sam_score"] * (0.3 + 0.7 * inside) * min(1.0, coverage / 0.15)
+            fill = inter / small_box_area
+            rank = cand["sam_score"] * (0.3 + 0.7 * inside) * min(1.0, fill / 0.15)
+            if fill > 0.85 and scope != "entire_patch":
+                rank *= 0.5
+
             cand["inside"] = inside
             cand["inside_box_ratio"] = inside
+            cand["fill"] = fill
+            cand["box_fill_ratio"] = fill
             cand["rank_score"] = rank
             filtered_candidates.append(cand)
+
+        # Box fallback: if at least one text candidate survived the inside filter,
+        # every box_only candidate: rank *= 0.6. If there is no surviving text candidate,
+        # box_only candidates keep their rank.
+        has_surviving_text = any(c["is_text"] for c in filtered_candidates)
+        if has_surviving_text:
+            for cand in filtered_candidates:
+                if not cand["is_text"]:
+                    cand["rank_score"] *= 0.6
     else:
         for cand in kept_candidates:
             cand["inside"] = None
             cand["inside_box_ratio"] = None
+            cand["fill"] = None
+            cand["box_fill_ratio"] = None
             cand["rank_score"] = cand["sam_score"]
             filtered_candidates.append(cand)
 
     # 4. Union candidate (only when a box is given)
     if small_box_mask is not None and small_box_area > 0:
-        union_members = [c for c in filtered_candidates if c.get("inside") is not None and c["inside"] >= 0.8]
+        potential_members = [
+            c
+            for c in filtered_candidates
+            if c["is_text"]
+            and c.get("inside") is not None
+            and c["inside"] >= 0.8
+            and c.get("fill") is not None
+            and c["fill"] <= 0.85
+        ]
+        potential_members.sort(key=lambda c: c["rank_score"], reverse=True)
+
+        union_members: list[dict[str, Any]] = []
+        for cand in potential_members:
+            cm = cand["small_mask"]
+            cm_area = cand["small_area"]
+            conflict = False
+            for added in union_members:
+                am = added["small_mask"]
+                am_area = added["small_area"]
+                inter = int(np.count_nonzero(cm & am))
+                union_area = cm_area + am_area - inter
+                iou = inter / union_area if union_area > 0 else 0.0
+                if iou >= 0.3:
+                    conflict = True
+                    break
+                if (cm_area > 0 and inter / cm_area >= 0.8) or (am_area > 0 and inter / am_area >= 0.8):
+                    conflict = True
+                    break
+            if not conflict:
+                union_members.append(cand)
+
         if len(union_members) >= 2:
             small_union_mask = np.bitwise_or.reduce([c["small_mask"] for c in union_members])
             small_union_area = int(np.count_nonzero(small_union_mask))
+            union_inter = int(np.count_nonzero(small_union_mask & small_box_mask))
+            union_inside = union_inter / small_union_area if small_union_area > 0 else 0.0
+            union_fill = union_inter / small_box_area
 
-            # Only create union if IoU is < 0.95 against EVERY kept candidate (not only the best member)
-            is_redundant = False
-            for cand in kept_candidates:
-                km = cand["small_mask"]
-                km_area = cand["small_area"]
-                u_inter = int(np.count_nonzero(small_union_mask & km))
-                u_union = small_union_area + km_area - u_inter
-                iou = u_inter / u_union if u_union > 0 else 0.0
-                if iou >= 0.95:
-                    is_redundant = True
-                    break
+            if union_fill <= 0.85:
+                # Only create union if IoU is < 0.95 against EVERY kept candidate (not only the best member)
+                is_redundant = False
+                for cand in kept_candidates:
+                    km = cand["small_mask"]
+                    km_area = cand["small_area"]
+                    u_inter = int(np.count_nonzero(small_union_mask & km))
+                    u_union = small_union_area + km_area - u_inter
+                    iou = u_inter / u_union if u_union > 0 else 0.0
+                    if iou >= 0.95:
+                        is_redundant = True
+                        break
 
-            if not is_redundant:
-                union_sam_score = max(c["sam_score"] for c in union_members)
-                union_inter = int(np.count_nonzero(small_union_mask & small_box_mask))
-                union_inside = union_inter / small_union_area if small_union_area > 0 else 0.0
-                union_coverage = union_inter / small_box_area
-                union_rank = union_sam_score * (0.3 + 0.7 * union_inside) * min(1.0, union_coverage / 0.15) * 1.05
+                if not is_redundant:
+                    union_sam_score = max(c["sam_score"] for c in union_members)
+                    union_rank = union_sam_score * (0.3 + 0.7 * union_inside) * min(1.0, union_fill / 0.15)
+                    if union_fill > 0.85 and scope != "entire_patch":
+                        union_rank *= 0.5
 
-                full_union_mask = np.bitwise_or.reduce([c["mask"] for c in union_members])
-                ys, xs = np.where(full_union_mask)
-                union_box = np.array(
-                    [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)],
-                    dtype=np.float32,
-                )
-                filtered_candidates.append({
-                    "mask": full_union_mask,
-                    "box": union_box,
-                    "sam_score": union_sam_score,
-                    "rank_score": union_rank,
-                    "sources": ["[union]"],
-                    "inside": union_inside,
-                    "inside_box_ratio": union_inside,
-                })
+                    full_union_mask = np.bitwise_or.reduce([c["mask"] for c in union_members])
+                    ys, xs = np.where(full_union_mask)
+                    union_box = np.array(
+                        [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)],
+                        dtype=np.float32,
+                    )
+                    filtered_candidates.append({
+                        "mask": full_union_mask,
+                        "box": union_box,
+                        "sam_score": union_sam_score,
+                        "rank_score": union_rank,
+                        "sources": ["[union]"],
+                        "inside": union_inside,
+                        "inside_box_ratio": union_inside,
+                        "fill": union_fill,
+                        "box_fill_ratio": union_fill,
+                        "is_text": False,
+                        "small_mask": small_union_mask,
+                        "small_area": small_union_area,
+                    })
 
     # 5. Sort by rank desc, cap at max_candidates
     filtered_candidates.sort(key=lambda c: c["rank_score"], reverse=True)
@@ -239,6 +299,7 @@ def rank_candidates(
             rank_scores=np.zeros((0,), dtype=np.float32),
             sources=[],
             inside_box_ratios=[],
+            fill_ratios=[],
         )
 
     masks = np.stack([c["mask"] for c in final_candidates], axis=0)
@@ -247,6 +308,7 @@ def rank_candidates(
     rank_scores = np.array([c["rank_score"] for c in final_candidates], dtype=np.float32)
     sources = [list(c["sources"]) for c in final_candidates]
     inside_box_ratios = [c.get("inside_box_ratio") for c in final_candidates]
+    fill_ratios = [c.get("box_fill_ratio") for c in final_candidates]
 
     return RankedCandidates(
         masks=masks,
@@ -255,4 +317,5 @@ def rank_candidates(
         rank_scores=rank_scores,
         sources=sources,
         inside_box_ratios=inside_box_ratios,
+        fill_ratios=fill_ratios,
     )

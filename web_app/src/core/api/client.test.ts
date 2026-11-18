@@ -234,6 +234,57 @@ describe('createApiClient', () => {
     expect(formData.get('export_profile')).toBe('full')
   })
 
+  it('segmentAuto() sends scope when present and omits when absent', async () => {
+    const mockResult: SegmentResult = {
+      metadata: {
+        prompt: 'patch',
+        mode: 'auto',
+        bbox_input: null,
+        image_size: [100, 100],
+        confidence_threshold: 0.35,
+        crop_padding_px: 12,
+        elapsed_ms: 100,
+        num_candidates: 0,
+        candidates: [],
+      },
+      candidates: [],
+      zipBlob: new Blob(['fake-zip']),
+      dispose: vi.fn(),
+    }
+    vi.spyOn(zipParser, 'parseSegmentZip').mockResolvedValue(mockResult)
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(new Blob(['fake-zip'], { type: 'application/zip' }), {
+          status: 200,
+          headers: { 'content-type': 'application/zip' },
+        }),
+      ),
+    )
+    globalThis.fetch = fetchMock
+
+    const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'secret-123', timeoutMs: 5000 })
+    const dummyBlob = new Blob(['img'], { type: 'image/jpeg' })
+
+    // With scope
+    await client.segmentAuto({
+      image: dummyBlob,
+      filename: 'test.jpg',
+      prompts: ['patch'],
+      scope: 'inner_artwork',
+    })
+    const formDataWithScope = fetchMock.mock.calls[0][1].body as FormData
+    expect(formDataWithScope.get('scope')).toBe('inner_artwork')
+
+    // Without scope
+    await client.segmentAuto({
+      image: dummyBlob,
+      filename: 'test.jpg',
+      prompts: ['patch'],
+    })
+    const formDataWithoutScope = fetchMock.mock.calls[1][1].body as FormData
+    expect(formDataWithoutScope.get('scope')).toBeNull()
+  })
+
   it('segmentAuto() omits artwork_box when null or undefined', async () => {
     const mockResult: SegmentResult = {
       metadata: {

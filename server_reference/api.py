@@ -359,6 +359,7 @@ def create_app(
         artwork_box: Optional[str] = Form(None),
         confidence_threshold: Optional[float] = Form(None),
         export_profile: Optional[str] = Form("lean"),
+        scope: Optional[str] = Form(None),
         _: None = Depends(verify_auth),
     ) -> Response:
         """Run multi-prompt and box SAM 3 segmentation with ranking."""
@@ -372,6 +373,17 @@ def create_app(
                 status_code=422,
                 detail=f"Invalid export_profile '{profile_clean}'. Allowed: ['full', 'lean']",
             )
+
+        # Validate scope: Optional form field in {entire_patch, inner_artwork, individual_decoration, unknown}
+        clean_scope: Optional[str] = None
+        if scope is not None:
+            scope_str = scope.strip()
+            if not scope_str or scope_str not in ("entire_patch", "inner_artwork", "individual_decoration", "unknown"):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid scope '{scope_str}'. Allowed: ['entire_patch', 'individual_decoration', 'inner_artwork', 'unknown']",
+                )
+            clean_scope = scope_str
 
         # Validate prompts (JSON array of 1..4 non-empty ASCII strings, each <= 64 chars; dedupe)
         if not prompts or not prompts.strip():
@@ -482,6 +494,7 @@ def create_app(
                 image_size=(engine_image.width, engine_image.height),
                 artwork_box_1000=parsed_box_1000,
                 max_candidates=max_candidates,
+                scope=clean_scope,
             )
             rank_ms = max(0, int((time.perf_counter() - t_rank_start) * 1000))
 
@@ -495,13 +508,20 @@ def create_app(
                     "rank_score": float(r),
                     "sources": s,
                     "inside_box_ratio": float(ib) if ib is not None else None,
+                    "box_fill_ratio": float(fb) if fb is not None else None,
                 }
-                for r, s, ib in zip(ranked.rank_scores, ranked.sources, ranked.inside_box_ratios)
+                for r, s, ib, fb in zip(
+                    ranked.rank_scores,
+                    ranked.sources,
+                    ranked.inside_box_ratios,
+                    ranked.fill_ratios,
+                )
             ]
             auto_meta = {
                 "prompts": clean_prompts,
                 "artwork_box": parsed_box_1000,
                 "box_cxcywh_norm": box_cxcywh_norm,
+                "scope": clean_scope,
             }
 
             t_export_start = time.perf_counter()
@@ -524,8 +544,9 @@ def create_app(
 
             # Safe logging like /segment (prompts, counts, timings; never images or tokens)
             logger.info(
-                "segment_auto finished: prompts=%r profile=%s infer_ms=%d rank_ms=%d export_ms=%d zip_bytes=%d num_candidates_total=%d",
+                "segment_auto finished: prompts=%r scope=%s profile=%s infer_ms=%d rank_ms=%d export_ms=%d zip_bytes=%d num_candidates_total=%d",
                 clean_prompts,
+                clean_scope,
                 profile_clean,
                 infer_ms,
                 rank_ms,

@@ -624,6 +624,9 @@ export const useAppStore = create<AppState>()((set, get) => ({
     if (box) {
       autoReq.artworkBox = box
     }
+    if (suggestion.scope) {
+      autoReq.scope = suggestion.scope
+    }
 
     const res = await executeSegmentation(set, get, async (signal) => {
       const client = getApiClient(connection)

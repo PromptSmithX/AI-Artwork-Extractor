@@ -95,6 +95,7 @@ def test_segment_auto_success_with_box(client: TestClient, fake_sam: FakeSam3Eng
             assert "rank_score" in c
             assert "sources" in c
             assert "inside_box_ratio" in c
+            assert "box_fill_ratio" in c
             assert isinstance(c["sources"], list)
             assert len(c["sources"]) > 0
 
@@ -133,8 +134,10 @@ def test_segment_auto_success_without_box(client: TestClient):
         assert meta["mode"] == "auto"
         assert meta["auto"]["artwork_box"] is None
         assert meta["auto"]["box_cxcywh_norm"] is None
+        assert meta["auto"]["scope"] is None
         for c in meta["candidates"]:
             assert c["inside_box_ratio"] is None
+            assert c["box_fill_ratio"] is None
 
 
 def test_segment_auto_422_cases(client: TestClient):
@@ -309,3 +312,46 @@ def test_segment_endpoint_still_rejects_auto_mode(client: TestClient):
     )
     assert resp.status_code == 422
     assert "Invalid mode 'auto'" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize("scope_val", ["entire_patch", "inner_artwork", "individual_decoration", "unknown"])
+def test_segment_auto_accepts_valid_scope(client: TestClient, scope_val: str):
+    """POST /api/v1/segment/auto accepts valid scope and includes it in metadata.auto.scope."""
+    headers = {"Authorization": f"Bearer {TEST_TOKEN}"}
+    img_bytes = _make_image_bytes()
+
+    resp = client.post(
+        "/api/v1/segment/auto",
+        headers=headers,
+        data={
+            "prompts": json.dumps(["patch"]),
+            "artwork_box": json.dumps([200, 200, 800, 800]),
+            "scope": scope_val,
+        },
+        files={"image": ("cap.png", img_bytes, "image/png")},
+    )
+
+    assert resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:
+        meta = json.loads(zf.read("result/metadata.json"))
+        assert meta["auto"]["scope"] == scope_val
+
+
+@pytest.mark.parametrize("bad_scope", ["invalid_scope", "", "   ", "FULL", "entire-patch"])
+def test_segment_auto_rejects_invalid_scope_422(client: TestClient, bad_scope: str):
+    """POST /api/v1/segment/auto returns 422 on invalid scope values."""
+    headers = {"Authorization": f"Bearer {TEST_TOKEN}"}
+    img_bytes = _make_image_bytes()
+
+    resp = client.post(
+        "/api/v1/segment/auto",
+        headers=headers,
+        data={
+            "prompts": json.dumps(["patch"]),
+            "scope": bad_scope,
+        },
+        files={"image": ("cap.png", img_bytes, "image/png")},
+    )
+
+    assert resp.status_code == 422
+    assert "scope" in resp.json()["detail"].lower()

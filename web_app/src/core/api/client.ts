@@ -307,6 +307,9 @@ export function createApiClient(config: ConnectionConfig): ApiClient {
       if (req.exportProfile !== undefined && req.exportProfile !== null) {
         formData.append('export_profile', req.exportProfile)
       }
+      if (req.scope !== undefined && req.scope !== null && req.scope !== '') {
+        formData.append('scope', req.scope)
+      }
 
       const headers: Record<string, string> = {}
       if (token) {

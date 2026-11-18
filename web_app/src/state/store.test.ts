@@ -385,6 +385,7 @@ describe('useAppStore', () => {
         expect.objectContaining({
           prompts: ['embroidered patch', 'patch', 'badge', 'logo'],
           artworkBox: [100, 200, 300, 400],
+          scope: 'entire_patch',
         }),
         expect.any(AbortSignal),
       )
@@ -411,6 +412,7 @@ describe('useAppStore', () => {
       expect(mockApiClient.segmentAuto).toHaveBeenCalledTimes(1)
       const callArg = vi.mocked(mockApiClient.segmentAuto!).mock.calls[0][0]
       expect(callArg.artworkBox).toBeUndefined()
+      expect(callArg.scope).toBe('entire_patch')
     })
 
     it('leaves nothing selected when result has 0 candidates', async () => {
