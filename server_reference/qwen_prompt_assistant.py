@@ -58,7 +58,7 @@ class QwenPromptAssistant:
         enabled: bool = True,
         min_free_vram_gb: float = 5.0,
         max_image_side: int = DEFAULT_ASSISTANT_MAX_IMAGE_SIDE,
-        max_new_tokens: int = 160,
+        max_new_tokens: int = 224,
         device: str = "cuda",
     ) -> None:
         self.model_id = model_id

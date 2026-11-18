@@ -78,7 +78,7 @@ def build_result_zip(
     result: SegResult,
     *,
     prompt: str,
-    mode: Mode,
+    mode: Mode | str,
     bbox_input: Optional[List[float]],
     threshold: float,
     elapsed_ms: int,
@@ -86,6 +86,9 @@ def build_result_zip(
     max_candidates: int = 12,
     export_profile: str = "lean",
     overlay_max_side: int = 768,
+    order_scores: Optional[Any] = None,
+    candidate_extra: Optional[List[dict]] = None,
+    auto_meta: Optional[dict] = None,
 ) -> bytes:
     """Export segmentation results into an in-memory ZIP package per contract §2.
 
@@ -115,8 +118,18 @@ def build_result_zip(
         else np.zeros((num_candidates_total, 4), dtype=np.float32)
     )
 
-    # Sort candidate indices by score descending
-    if num_candidates_total > 0 and len(scores) >= num_candidates_total:
+    # Sort candidate indices by score descending (or order_scores if given)
+    if order_scores is not None:
+        ord_arr = (
+            order_scores.reshape(-1)
+            if hasattr(order_scores, "reshape")
+            else np.array(order_scores, dtype=np.float32)
+        )
+        if num_candidates_total > 0 and len(ord_arr) >= num_candidates_total:
+            order = np.argsort(-ord_arr[:num_candidates_total])
+        else:
+            order = np.arange(num_candidates_total)
+    elif num_candidates_total > 0 and len(scores) >= num_candidates_total:
         order = np.argsort(-scores[:num_candidates_total])
     else:
         order = np.arange(num_candidates_total)
@@ -250,6 +263,10 @@ def build_result_zip(
             if crop_filename is not None:
                 files_dict["cutout_crop"] = crop_filename
 
+            extra_dict = {}
+            if candidate_extra is not None and orig_idx < len(candidate_extra):
+                extra_dict = candidate_extra[orig_idx]
+
             candidate_meta = CandidateMeta(
                 id=new_id,
                 score=score_val,
@@ -257,10 +274,15 @@ def build_result_zip(
                 mask_area_px=int(np.sum(mask)),
                 crop_box_xyxy_px=crop_box_xyxy_px,
                 files=files_dict,
+                **extra_dict,
             )
             candidates_meta.append(candidate_meta)
 
         # 5. SegmentMetadata
+        meta_kwargs = {}
+        if auto_meta is not None:
+            meta_kwargs["auto"] = auto_meta
+
         metadata = SegmentMetadata(
             prompt=prompt,
             mode=mode,
@@ -274,9 +296,19 @@ def build_result_zip(
             num_candidates=len(candidates_meta),
             num_candidates_total=num_candidates_total,
             candidates=candidates_meta,
+            **meta_kwargs,
         )
 
-        metadata_json = metadata.model_dump_json(indent=2)
+        metadata_dict = metadata.model_dump(mode="json")
+        if auto_meta is None:
+            metadata_dict.pop("auto", None)
+        if candidate_extra is None:
+            for c in metadata_dict.get("candidates", []):
+                c.pop("rank_score", None)
+                c.pop("sources", None)
+                c.pop("inside_box_ratio", None)
+
+        metadata_json = json.dumps(metadata_dict, indent=2)
         zf.writestr("result/metadata.json", metadata_json.encode("utf-8"))
 
     return zip_buffer.getvalue()

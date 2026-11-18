@@ -7,7 +7,7 @@ from server_reference.qwen_prompt_assistant import (
     PromptAssistantOutputError,
     parse_suggestion,
 )
-from server_reference.schemas import Scope
+from server_reference.schemas import PromptSuggestion, Scope
 
 
 def test_parse_plain_json():
@@ -320,4 +320,90 @@ def test_validate_suggestion_direct_cases():
     res_clarify = validate_suggestion(clarify)
     assert res_clarify.sam_prompt == ""
     assert res_clarify.needs_clarification is True
+
+
+def test_artwork_box_validation():
+    """Verify artwork_box normalization rules: rounding, clamping, inverted/tiny/empty handling."""
+    from server_reference.prompt_assistant_common import validate_suggestion
+
+    base = PromptSuggestion(
+        target_description="Patch",
+        scope=Scope.ENTIRE_PATCH,
+        sam_prompt="patch",
+        needs_clarification=False,
+    )
+
+    # Good box kept
+    base.artwork_box = [100, 100, 800, 800]
+    assert validate_suggestion(base).artwork_box == [100, 100, 800, 800]
+
+    # Floats rounded
+    base.artwork_box = [100.2, 99.8, 800.4, 799.6]
+    assert validate_suggestion(base).artwork_box == [100, 100, 800, 800]
+
+    # Out-of-range clamped
+    base.artwork_box = [-50, -20, 1200, 1500]
+    assert validate_suggestion(base).artwork_box == [0, 0, 1000, 1000]
+
+    # Inverted box -> None
+    base.artwork_box = [800, 800, 100, 100]
+    assert validate_suggestion(base).artwork_box is None
+
+    # Tiny area (< 10000 = 1% frame) -> None
+    base.artwork_box = [100, 100, 150, 150]
+    assert validate_suggestion(base).artwork_box is None
+
+    # Exact threshold area (100 * 100 = 10000) -> kept
+    base.artwork_box = [100, 100, 200, 200]
+    assert validate_suggestion(base).artwork_box == [100, 100, 200, 200]
+
+    # Empty list -> None
+    base.artwork_box = []
+    assert validate_suggestion(base).artwork_box is None
+
+    # Missing / None -> None
+    base.artwork_box = None
+    assert validate_suggestion(base).artwork_box is None
+
+
+def test_parse_suggestion_with_garbage_box():
+    """parse_suggestion tolerates missing or garbage artwork_box without failing."""
+    raw_template = """{{
+        "target_description": "Patch",
+        "scope": "entire_patch",
+        "sam_prompt": "patch",
+        "alternative_prompts": ["badge"],
+        {box_field}
+        "needs_clarification": false,
+        "reason": "Test"
+    }}"""
+
+    # String box
+    sug1 = parse_suggestion(raw_template.format(box_field='"artwork_box": "not a box",'))
+    assert sug1.artwork_box is None
+    assert sug1.sam_prompt == "patch"
+
+    # Dict box
+    sug2 = parse_suggestion(raw_template.format(box_field='"artwork_box": {"x": 10},'))
+    assert sug2.artwork_box is None
+
+    # 2 elements
+    sug3 = parse_suggestion(raw_template.format(box_field='"artwork_box": [100, 200],'))
+    assert sug3.artwork_box is None
+
+    # String elements in list
+    sug4 = parse_suggestion(raw_template.format(box_field='"artwork_box": ["a", "b", "c", "d"],'))
+    assert sug4.artwork_box is None
+
+    # Null box
+    sug5 = parse_suggestion(raw_template.format(box_field='"artwork_box": null,'))
+    assert sug5.artwork_box is None
+
+    # Missing field
+    sug6 = parse_suggestion(raw_template.format(box_field=''))
+    assert sug6.artwork_box is None
+
+    # Good box in JSON
+    sug7 = parse_suggestion(raw_template.format(box_field='"artwork_box": [150.2, 150.8, 850.1, 850.9],'))
+    assert sug7.artwork_box == [150, 151, 850, 851]
 
