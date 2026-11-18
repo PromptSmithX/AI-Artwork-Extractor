@@ -151,6 +151,32 @@ npm run lint
 ```
 *(Kết quả kỳ vọng: 0 errors, 0 warnings).*
 
+### 3. Đánh giá Cấu hình "Tự tách" (Evaluation CLI for "Tự tách")
+
+Công cụ `tools/eval_auto_extract.py` cho phép đo đạc định lượng trên 20–30 ảnh sản phẩm thực tế xem VLM artwork box và multi-prompt ranking có thực sự cải thiện candidate top-1 hay không, hỗ trợ cả server Qwen (dev notebook) lẫn GPT-6 Luna (exp notebook):
+
+```bash
+python tools/eval_auto_extract.py --base-url <COLAB_TUNNEL_URL> --token <BEARER_TOKEN> --images <DIR> --out <OUT_DIR> [--threshold 0.35] [--request ""] [--limit N]
+```
+
+- **Bearer Token:** Truyền qua `--token` hoặc biến môi trường `AAE_TOKEN`. Script đảm bảo tuyệt đối không bao giờ in hoặc ghi token vào log, CSV hay HTML.
+- **Tiết kiệm chi phí Assistant:** Endpoint `POST /api/v1/assistant/prompt` chỉ được gọi **đúng 1 lần** cho mỗi ảnh và tái sử dụng kết quả cho 3 cấu hình phân đoạn SAM:
+  - `a_text`: `POST /api/v1/segment` mode `text`, prompt = `sam_prompt`.
+  - `b_box`: `POST /api/v1/segment/auto` prompts = `[sam_prompt]`, kèm `artwork_box` nếu có.
+  - `c_multi`: `POST /api/v1/segment/auto` prompts = `dedupe([sam_prompt] + alternative_prompts)[:4]`, kèm `artwork_box` nếu có.
+- **Xử lý lỗi & 409:** Nếu SAM gặp lỗi 409 (busy), script tự động chờ 2s và retry tối đa 3 lần (chỉ áp dụng cho SAM — không bao giờ retry gọi assistant).
+- **Kết quả xuất ra (`--out`):**
+  - `<stem>/original.png`: Ảnh gốc thu nhỏ về cạnh tối đa 768px.
+  - `<stem>/vlm_box.png`: Ảnh gốc thu nhỏ có vẽ khung VLM box (nếu có).
+  - `<stem>/<config>.png`: Ảnh overlay hoặc cutout của candidate top-1 cho từng cấu hình.
+  - `results.csv`: Bảng tổng hợp chi tiết (`image`, `sam_prompt`, `alternative_prompts`, `artwork_box`, `needs_clarification`, kèm `num_candidates`, `top1_score`, `top1_rank_score`, `top1_sources`, `elapsed_ms`, `error` cho từng cấu hình) và 3 cột rỗng `a_ok`, `b_ok`, `c_ok` để người dùng đánh giá.
+  - `index.html`: Contact sheet độc lập hoàn toàn (không dùng thư viện ngoài, chạy trực tiếp từ đĩa), hiển thị ảnh so sánh trực quan, cập nhật số lượng checkbox theo thời gian thực và cho phép tải về judgments CSV.
+
+Kiểm thử tự động cho công cụ đánh giá (mock HTTP, không cần mạng):
+```bash
+python -m pytest tests/tools/test_eval_auto_extract.py -v
+```
+
 ---
 
 ## 5. Danh mục Kiểm thử Thủ công trên Google Colab T4 (Manual Checklists)
