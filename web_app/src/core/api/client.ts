@@ -88,6 +88,15 @@ function handleStatusError(
   if (status === 422) {
     throw new ApiError('validation', 422, detail || 'Validation error.')
   }
+  if (status === 424) {
+    if (endpoint === 'assistant') {
+      throw new ApiError(
+        'assistant_bad_output',
+        424,
+        detail || 'Assistant returned unparseable output.',
+      )
+    }
+  }
   if (status === 502) {
     if (endpoint === 'assistant') {
       throw new ApiError(

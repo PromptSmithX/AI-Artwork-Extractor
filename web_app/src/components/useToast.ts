@@ -33,9 +33,13 @@ export const formatApiErrorMessage = (kind: ApiErrorKind, detail?: string): stri
     case 'validation':
       return `Dữ liệu không hợp lệ: ${detail || 'vui lòng kiểm tra lại prompt hoặc box.'}`
     case 'assistant_bad_output':
-      return 'Prompt Assistant trả về phản hồi không hợp lệ. Vui lòng thử lại.'
+      return detail && detail.trim()
+        ? `Prompt Assistant trả về phản hồi không hợp lệ. Vui lòng thử lại. (${detail})`
+        : 'Prompt Assistant trả về phản hồi không hợp lệ. Vui lòng thử lại.'
     case 'assistant_unavailable':
-      return 'Prompt Assistant tạm thời không khả dụng — dùng prompt thủ công.'
+      return detail && detail.trim()
+        ? `Prompt Assistant tạm thời không khả dụng — dùng prompt thủ công. (${detail})`
+        : 'Prompt Assistant tạm thời không khả dụng — dùng prompt thủ công.'
     case 'sam_unavailable':
       return 'SAM 3 chưa sẵn sàng hoặc gặp sự cố VRAM trên Colab.'
     case 'feature_unavailable':

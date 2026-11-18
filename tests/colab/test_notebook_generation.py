@@ -405,15 +405,21 @@ def test_stop_cell_guarded_by_flag(notebook_data: Dict[str, Any]) -> None:
 
 
 def test_final_server_status_cell(notebook_data: Dict[str, Any]) -> None:
-    """Verify final server status cell re-prints URL and checks health without revealing token."""
+    """Verify server status cell re-prints URL and checks health without revealing token."""
     cells = notebook_data["cells"]
     code_cells = [c for c in cells if c.get("cell_type") == "code"]
-    last_code_cell = "".join(code_cells[-1].get("source", []))
+    status_cell = None
+    for c in code_cells:
+        src = "".join(c.get("source", []))
+        if "TRẠNG THÁI SERVER" in src:
+            status_cell = src
+            break
 
-    assert "TRẠNG THÁI SERVER" in last_code_cell
-    assert "tunnel_url" in last_code_cell
-    assert "/health" in last_code_cell
-    assert "API_TOKEN" not in last_code_cell
+    assert status_cell is not None, "Server status cell not found"
+    assert "TRẠNG THÁI SERVER" in status_cell
+    assert "tunnel_url" in status_cell
+    assert "/health" in status_cell
+    assert "API_TOKEN" not in status_cell
 
 
 def test_vitmatte_model_id_matches_matting_engine(notebook_data: Dict[str, Any]) -> None:
@@ -543,5 +549,44 @@ def test_embedded_package_importable_in_temp_dir(notebook_data: Dict[str, Any]) 
                 if k == "server_reference" or k.startswith("server_reference."):
                     del sys.modules[k]
             sys.modules.update(saved_modules)
+
+
+def test_notebook_contains_server_logs_section_and_troubleshooting(notebook_data: Dict[str, Any]) -> None:
+    """Verify notebook has section 18b for reading server logs and mentions it in troubleshooting."""
+    markdown_texts = [
+        "".join(c.get("source", []))
+        for c in notebook_data["cells"]
+        if c.get("cell_type") == "markdown"
+    ]
+    code_texts = [
+        "".join(c.get("source", []))
+        for c in notebook_data["cells"]
+        if c.get("cell_type") == "code"
+    ]
+
+    # Section 18b markdown heading
+    assert any("## 18b. Xem log server" in text for text in markdown_texts), (
+        "Notebook missing markdown heading '## 18b. Xem log server'"
+    )
+
+    # Section 18b code cell reading /content/server.log and printing last 80 lines
+    log_cell = None
+    for code in code_texts:
+        if "/content/server.log" in code and "[-80:]" in code:
+            log_cell = code
+            break
+    assert log_cell is not None, "Missing code cell reading /content/server.log (last 80 lines)"
+    assert "os.path.exists" in log_cell
+
+    # Troubleshooting mentions server log
+    troubleshooting_md = None
+    for md in markdown_texts:
+        if "## Hướng dẫn xử lý sự cố (Troubleshooting)" in md:
+            troubleshooting_md = md
+            break
+    assert troubleshooting_md is not None, "Troubleshooting section not found"
+    assert "/content/server.log" in troubleshooting_md
+    assert "18b" in troubleshooting_md
+
 
 

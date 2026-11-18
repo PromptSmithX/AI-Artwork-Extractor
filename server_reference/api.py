@@ -194,7 +194,7 @@ def create_app(
         except PromptAssistantUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc))
         except PromptAssistantOutputError as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
+            raise HTTPException(status_code=424, detail=str(exc))
         except HTTPException:
             raise
         except Exception:

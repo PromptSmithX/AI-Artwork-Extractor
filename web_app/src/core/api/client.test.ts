@@ -334,7 +334,19 @@ describe('createApiClient', () => {
       )
     })
 
-    it('maps 502 on assistant to assistant_bad_output', async () => {
+    it('maps 424 on assistant to assistant_bad_output', async () => {
+      setupResponse(424, JSON.stringify({ detail: 'Unbalanced braces in JSON object (output truncated at max_new_tokens=448)' }))
+      const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'token', timeoutMs: 5000 })
+
+      await expect(client.suggestPrompt({ image: new Blob(), filename: 'a.png', userRequest: 'hi', scopePreference: 'auto' })).rejects.toSatisfy(
+        (err: ApiError) =>
+          err.kind === 'assistant_bad_output' &&
+          err.status === 424 &&
+          err.detail === 'Unbalanced braces in JSON object (output truncated at max_new_tokens=448)',
+      )
+    })
+
+    it('maps 502 on assistant to assistant_bad_output (fallback for older servers)', async () => {
       setupResponse(502, JSON.stringify({ detail: 'JSON parse error from Qwen' }))
       const client = createApiClient({ baseUrl: 'http://localhost:8000', token: 'token', timeoutMs: 5000 })
 

@@ -955,10 +955,39 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
         )
     )
 
+    # 17b. Server Logs (18b)
+    cells.append(
+        _make_markdown_cell(
+            "## 18b. Xem log server\n"
+            "\n"
+            "In 80 dòng log gần nhất của uvicorn và server inference từ `/content/server.log` để theo dõi tiến trình và gỡ lỗi khi gặp sự cố.",
+            next_id("h_server_logs"),
+        )
+    )
+    cells.append(
+        _make_code_cell(
+            "import os\n"
+            "\n"
+            "log_path = \"/content/server.log\"\n"
+            "if os.path.exists(log_path):\n"
+            "    with open(log_path, \"r\", encoding=\"utf-8\", errors=\"replace\") as f:\n"
+            "        lines = f.readlines()\n"
+            "    print(f\"=== {log_path} (80 dòng cuối / tổng {len(lines)} dòng) ===\\n\")\n"
+            "    print(\"\".join(lines[-80:]))\n"
+            "else:\n"
+            "    print(f\"Chưa tìm thấy file log tại '{log_path}'. Server có thể chưa được khởi động hoặc tính năng ghi log bị tắt.\")\n",
+            next_id("code_server_logs"),
+        )
+    )
+
     # 18. Troubleshooting Markdown
     cells.append(
         _make_markdown_cell(
             "## Hướng dẫn xử lý sự cố (Troubleshooting)\n"
+            "\n"
+            "- **Xem log server và uvicorn khi gặp lỗi (HTTP 424, 502, tunnel error)**:\n"
+            "  Nếu gặp lỗi hoặc phản hồi không như ý, hãy chạy cell tại **Mục 18b. Xem log server** để xem 80 dòng log gần nhất từ `/content/server.log`. "
+            "File này ghi lại toàn bộ thông báo chi tiết từ uvicorn và backend server_reference (bao gồm chi tiết lỗi Qwen prompt assistant nếu output bị cắt ngắn).\n"
             "\n"
             "- **Tunnel URL thay đổi khi khởi động lại**:\n"
             "  Cloudflare Quick Tunnel tự động cấp một URL `https://*.trycloudflare.com` ngẫu nhiên mỗi khi tiến trình chạy lại. "

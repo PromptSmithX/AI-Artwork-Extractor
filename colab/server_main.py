@@ -171,6 +171,7 @@ def start_uvicorn(
     host: str = "127.0.0.1",
     port: int = 8000,
     timeout: float = 30.0,
+    log_file: str | None = "/content/server.log",
 ) -> Tuple[Any, threading.Thread]:
     """Start uvicorn server in a daemon background thread and wait for /health response."""
     import requests
@@ -183,6 +184,48 @@ def start_uvicorn(
         log_level="info",
         loop="asyncio",
     )
+
+    if log_file:
+        log_path = os.path.abspath(log_file)
+        log_dir = os.path.dirname(log_path)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+
+        target_loggers = [
+            logging.getLogger("uvicorn"),
+            logging.getLogger("uvicorn.error"),
+            logging.getLogger("uvicorn.access"),
+            logging.getLogger("server_reference"),
+        ]
+        logging.getLogger("server_reference").setLevel(logging.INFO)
+
+        existing_handler: logging.FileHandler | None = None
+        for lg in target_loggers:
+            for h in lg.handlers:
+                if isinstance(h, logging.FileHandler) and getattr(h, "baseFilename", None):
+                    if os.path.abspath(h.baseFilename) == log_path:
+                        existing_handler = h
+                        break
+            if existing_handler is not None:
+                break
+
+        if existing_handler is not None:
+            file_handler = existing_handler
+        else:
+            file_handler = logging.FileHandler(log_path, encoding="utf-8")
+            file_handler.setLevel(logging.INFO)
+            file_handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+            )
+
+        for lg in target_loggers:
+            if not any(
+                isinstance(h, logging.FileHandler)
+                and getattr(h, "baseFilename", None)
+                and os.path.abspath(h.baseFilename) == log_path
+                for h in lg.handlers
+            ):
+                lg.addHandler(file_handler)
     server = uvicorn.Server(config=config)
     thread = threading.Thread(target=server.run, daemon=True, name="uvicorn-worker-thread")
     thread.start()

@@ -18,6 +18,7 @@ from colab.server_main import (
     parse_tunnel_url_from_text,
     prefetch_matting_weights,
     start_cloudflared,
+    start_uvicorn,
     stop_server_and_tunnel,
 )
 from server_reference.errors import PromptAssistantUnavailable
@@ -254,4 +255,75 @@ def test_make_before_matting_hook_no_cuda_no_op() -> None:
     )
     hook()
     mock_assistant.unload.assert_not_called()
+
+
+def test_start_uvicorn_attaches_single_file_handler_on_rerun() -> None:
+    """start_uvicorn with a tmp log_file attaches exactly one handler even when called twice."""
+    import logging
+    import os
+    import tempfile
+
+    target_names = ["uvicorn", "uvicorn.error", "uvicorn.access", "server_reference"]
+    mock_app = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        log_path = os.path.join(tmp_dir, "server.log")
+
+        try:
+            with patch("uvicorn.Server") as mock_server_cls, \
+                 patch("threading.Thread") as mock_thread_cls, \
+                 patch("requests.get", return_value=mock_resp):
+
+                mock_server_cls.return_value = MagicMock()
+                mock_thread_cls.return_value = MagicMock()
+
+                # First call
+                s1, t1 = start_uvicorn(mock_app, log_file=log_path)
+                assert s1 is not None
+
+                # Verify handler attached to all 4 loggers and level is INFO
+                for name in target_names:
+                    lg = logging.getLogger(name)
+                    matching = [
+                        h for h in lg.handlers
+                        if isinstance(h, logging.FileHandler)
+                        and getattr(h, "baseFilename", None)
+                        and os.path.abspath(h.baseFilename) == os.path.abspath(log_path)
+                    ]
+                    assert len(matching) == 1
+                    assert matching[0].level == logging.INFO
+                    assert matching[0].encoding.lower() == "utf-8"
+                    assert "%(asctime)s" in matching[0].formatter._fmt
+
+                assert logging.getLogger("server_reference").level == logging.INFO
+
+                # Second call (re-run)
+                s2, t2 = start_uvicorn(mock_app, log_file=log_path)
+                assert s2 is not None
+
+                # Verify still exactly one handler on each logger (no duplicates)
+                for name in target_names:
+                    lg = logging.getLogger(name)
+                    matching = [
+                        h for h in lg.handlers
+                        if isinstance(h, logging.FileHandler)
+                        and getattr(h, "baseFilename", None)
+                        and os.path.abspath(h.baseFilename) == os.path.abspath(log_path)
+                    ]
+                    assert len(matching) == 1
+        finally:
+            # Cleanup handlers and close file so Windows tmp dir can be cleaned up
+            for name in target_names:
+                lg = logging.getLogger(name)
+                for h in list(lg.handlers):
+                    if (
+                        isinstance(h, logging.FileHandler)
+                        and getattr(h, "baseFilename", None)
+                        and os.path.abspath(h.baseFilename) == os.path.abspath(log_path)
+                    ):
+                        lg.removeHandler(h)
+                        h.close()
+
 
