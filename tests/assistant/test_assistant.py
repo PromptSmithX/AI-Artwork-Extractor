@@ -34,7 +34,7 @@ class SubclassPromptAssistant(QwenPromptAssistant):
         self.model = MagicMock()
         self.processor = MagicMock()
 
-    def _generate(self, messages: list[dict[str, Any]]) -> str:
+    def _generate(self, messages: list[dict[str, Any]]) -> tuple[str, int]:
         self.call_count += 1
         self.received_messages.append(messages)
         if not self.outputs:
@@ -42,7 +42,13 @@ class SubclassPromptAssistant(QwenPromptAssistant):
         next_output = self.outputs.pop(0)
         if isinstance(next_output, Exception):
             raise next_output
-        return next_output
+        if isinstance(next_output, tuple):
+            text, tokens = next_output
+            self._last_num_new_tokens = int(tokens)
+            return text, int(tokens)
+        tokens = getattr(self, "mock_tokens", len(next_output.split()))
+        self._last_num_new_tokens = int(tokens)
+        return next_output, int(tokens)
 
 
 def test_init_defaults():
@@ -54,7 +60,7 @@ def test_init_defaults():
     assert asst.loaded is False
     assert asst.min_free_vram_gb == 5.0
     assert asst.max_image_side == 768
-    assert asst.max_new_tokens == 224
+    assert asst.max_new_tokens == 448
     assert asst.device == "cuda"
     assert asst.last_error == ""
 
@@ -328,6 +334,10 @@ def test_generate_casts_float_inputs():
             return self
 
         def __getitem__(self, item):
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], slice):
+                start = item[1].start or 0
+                stop = item[1].stop if item[1].stop is not None else self.shape[1]
+                return FakeTensor(self._is_float, shape=(self.shape[0], max(0, stop - start)))
             return self
 
     float_tensor = FakeTensor(is_float=True)
@@ -349,9 +359,11 @@ def test_generate_casts_float_inputs():
     asst.model = fake_model
     asst.processor = fake_processor
 
-    output = asst._generate([{"role": "user", "content": "hi"}])
+    output, num_tokens = asst._generate([{"role": "user", "content": "hi"}])
 
     assert output == '{"sam_prompt": "patch"}'
+    assert num_tokens == 4
+    assert asst._last_num_new_tokens == 4
     # Floating-point tensor cast to model.dtype
     assert float_tensor.calls == [("cuda:0", "fake_float16")]
     # Non-floating-point tensor moved to device without dtype
@@ -410,4 +422,46 @@ def test_fake_prompt_assistant_empty_request():
     # Non-empty request retains previous behaviour
     sug_nonempty = fake.suggest(img, "Tách logo")
     assert sug_nonempty.sam_prompt == "embroidered fabric patch"
+
+
+def test_suggest_truncation_warning_and_extended_detail():
+    """When Qwen output is invalid and new_tokens >= max_new_tokens, log warning and extend detail."""
+    truncated_json = '{"target_description": "Một bông hoa thêu trên túi vải canvas rất đẹp", "scope": "inner_artwork", "sam_prompt": "emb'
+    asst = SubclassPromptAssistant(outputs=[(truncated_json, 448)], max_new_tokens=448)
+    img = Image.new("RGB", (100, 100), "white")
+
+    with patch("server_reference.qwen_prompt_assistant.logger.warning") as mock_warn:
+        with pytest.raises(PromptAssistantOutputError) as exc_info:
+            asst.suggest(img, "Tách bông hoa")
+
+        assert "(output truncated at max_new_tokens=448)" in str(exc_info.value)
+        assert asst._last_num_new_tokens == 448
+        mock_warn.assert_called_once()
+        args = mock_warn.call_args[0]
+        assert "Qwen output invalid: %s | new_tokens=%d/%d truncated=%s | tail=%r" in args[0]
+        # args: (fmt, reason, n, max, truncated, tail)
+        assert args[2] == 448  # n
+        assert args[3] == 448  # max
+        assert args[4] is True  # truncated
+        assert args[5] == truncated_json[-300:]  # tail
+
+
+def test_suggest_invalid_not_truncated_logs_warning_without_extension():
+    """When Qwen output is invalid but new_tokens < max_new_tokens, log warning with truncated=False and do not extend detail."""
+    invalid_json = '{"not_json": true'
+    asst = SubclassPromptAssistant(outputs=[(invalid_json, 120)], max_new_tokens=448)
+    img = Image.new("RGB", (100, 100), "white")
+
+    with patch("server_reference.qwen_prompt_assistant.logger.warning") as mock_warn:
+        with pytest.raises(PromptAssistantOutputError) as exc_info:
+            asst.suggest(img, "Tách logo")
+
+        assert "(output truncated" not in str(exc_info.value)
+        assert asst._last_num_new_tokens == 120
+        mock_warn.assert_called_once()
+        args = mock_warn.call_args[0]
+        assert args[2] == 120  # n
+        assert args[3] == 448  # max
+        assert args[4] is False  # truncated
+
 

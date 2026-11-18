@@ -350,7 +350,7 @@ def test_busy_concurrency_409(client: TestClient):
 
 
 def test_assistant_endpoints(fake_sam: FakeSam3Engine):
-    """Test assistant ok, 503 unavailable, 502 bad output, and validation errors."""
+    """Test assistant ok, 503 unavailable, 424 bad output, and validation errors."""
     headers = {"Authorization": f"Bearer {TEST_TOKEN}"}
     img_bytes = _make_image_bytes("JPEG")
 
@@ -394,18 +394,18 @@ def test_assistant_endpoints(fake_sam: FakeSam3Engine):
     )
     assert resp_none.status_code == 503
 
-    # 3. Assistant output error -> 502
+    # 3. Assistant output error -> 424
     asst_bad_out = FakePromptAssistant(available=True, loaded=True, raise_output_error=True)
     app_bad = create_app(sam_engine=fake_sam, assistant=asst_bad_out, api_token=TEST_TOKEN)
     client_bad = TestClient(app_bad)
 
-    resp_502 = client_bad.post(
+    resp_424 = client_bad.post(
         "/api/v1/assistant/prompt",
         headers=headers,
         data={"user_request": "Tách huy hiệu"},
         files={"image": ("cap.jpg", img_bytes, "image/jpeg")},
     )
-    assert resp_502.status_code == 502
+    assert resp_424.status_code == 424
 
     # 4. user_request validation (empty or missing -> 200 auto mode, >1000 chars -> 422)
     resp_empty_req = client_ok.post(

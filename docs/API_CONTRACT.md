@@ -66,7 +66,7 @@ Fields:
 English noun phrases** (SAM 3 only understands English) even when the request is Vietnamese;
 `target_description`, `reason`, `clarification_question` may be Vietnamese. The assistant treats a non-ASCII
 `sam_prompt` as invalid output (retry once), and drops non-ASCII alternatives. 503 → assistant unavailable (not loaded / OOM / disabled);
-502 → model produced invalid JSON after one retry. Never runs SAM.
+424 → model produced invalid JSON (or output truncated). Never runs SAM (fallback 502 for older servers).
 
 ---
 
@@ -196,7 +196,7 @@ Executes planar perspective correction (homography, manual or automatic) or Thin
 | **413** | Payload Too Large | All upload endpoints | Uploaded file size exceeds `MAX_UPLOAD_MB` (default 20MB) |
 | **415** | Unsupported Media Type | All upload endpoints | Uploaded file is corrupt or not in allowed formats (JPG, PNG, WebP) |
 | **422** | Unprocessable Entity | All endpoints | Validation failure: dimension mismatch, empty mask (`"mask is empty"`), mask < 64 px in auto_perspective (`"mask too small for automatic quad detection (need >= 64 px)"`), degenerate points, collinear points, non-convex quad, counter-clockwise quad, max side > 4096px, bad JSON syntax |
-| **502** | Bad Gateway | `/api/v1/assistant/prompt` | Qwen assistant generated unparseable output after retry |
+| **424** | Failed Dependency | `/api/v1/assistant/prompt` | Qwen assistant generated unparseable or truncated output (changed from 502 to avoid Cloudflare masking; older servers return 502) |
 | **503** | Service Unavailable | `/segment`, `/assistant/prompt`, `/postprocess/matte` | Model not loaded, prompt assistant disabled, or ViTMatte disabled on server (`ENABLE_VITMATTE = False`) |
 | **507** | Insufficient Storage | `/api/v1/postprocess/matte` | GPU Out of Memory (CUDA OOM) during edge refinement. Handled gracefully; original SAM cutout is unchanged |
 | **500** | Internal Server Error | All endpoints | Unexpected runtime error (detail never leaks tokens or image buffers) |
@@ -392,7 +392,7 @@ class PromptAssistantUnavailable(RuntimeError): ...
 class PromptAssistantOutputError(RuntimeError): ...
 class QwenPromptAssistant:
     def __init__(self, model_id="Qwen/Qwen3-VL-4B-Instruct", enabled=True,
-                 min_free_vram_gb=5.0, max_image_side=768, max_new_tokens=224): ...
+                 min_free_vram_gb=5.0, max_image_side=768, max_new_tokens=448): ...
     available: bool
     loaded: bool
     def load(self) -> None

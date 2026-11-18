@@ -6,6 +6,7 @@ and noun phrases for SAM 3 text prompts.
 from __future__ import annotations
 
 import io
+import logging
 import os
 from typing import Any, List, Optional
 
@@ -48,6 +49,8 @@ __all__ = [
     "QwenPromptAssistant",
 ]
 
+logger = logging.getLogger("server_reference.qwen_prompt_assistant")
+
 
 class QwenPromptAssistant:
     """Assistant powered by Qwen3-VL-4B-Instruct for generating SAM 3 prompts."""
@@ -58,7 +61,7 @@ class QwenPromptAssistant:
         enabled: bool = True,
         min_free_vram_gb: float = 5.0,
         max_image_side: int = DEFAULT_ASSISTANT_MAX_IMAGE_SIDE,
-        max_new_tokens: int = 224,
+        max_new_tokens: int = 448,
         device: str = "cuda",
     ) -> None:
         self.model_id = model_id
@@ -72,6 +75,7 @@ class QwenPromptAssistant:
         self.last_error: str = ""
         self.model: Any = None
         self.processor: Any = None
+        self._last_num_new_tokens: int = 0
 
     @property
     def available(self) -> bool:
@@ -171,10 +175,11 @@ class QwenPromptAssistant:
         """Ensure image is an RGB PIL Image with max side <= max_side keeping aspect ratio."""
         return prepare_assistant_image(image, max_side)
 
-    def _generate(self, messages: list[dict[str, Any]]) -> str:
+    def _generate(self, messages: list[dict[str, Any]]) -> tuple[str, int]:
         """Execute model generation using Hugging Face transformers.
 
         Overridable in subclasses for testing without GPU/torch.
+        Returns a tuple of (generated_text, num_new_tokens).
         """
         import torch
 
@@ -209,13 +214,20 @@ class QwenPromptAssistant:
                 top_k=None,
             )
             trimmed_ids = generated_ids[:, prompt_len:]
+            num_new_tokens = (
+                int(trimmed_ids.shape[1])
+                if hasattr(trimmed_ids, "shape") and len(trimmed_ids.shape) > 1
+                else 0
+            )
+            self._last_num_new_tokens = num_new_tokens
             output_texts = self.processor.batch_decode(
                 trimmed_ids,
                 skip_special_tokens=True,
                 clean_up_tokenization_spaces=False,
             )
             del inputs, generated_ids
-            return output_texts[0] if output_texts else ""
+            raw_text = output_texts[0] if output_texts else ""
+            return raw_text, num_new_tokens
 
     def suggest(
         self,
@@ -254,7 +266,13 @@ class QwenPromptAssistant:
         ]
 
         try:
-            raw_text = self._generate(messages)
+            gen_out = self._generate(messages)
+            if isinstance(gen_out, tuple):
+                raw_text, num_new_tokens = gen_out
+            else:
+                raw_text = gen_out
+                num_new_tokens = getattr(self, "_last_num_new_tokens", 0)
+            self._last_num_new_tokens = num_new_tokens
         except Exception as e:
             if self._is_oom_error(e):
                 self.unload()
@@ -263,7 +281,26 @@ class QwenPromptAssistant:
                 raise PromptAssistantUnavailable(self.last_error) from e
             raise
 
-        return parse_suggestion(raw_text)
+        try:
+            return parse_suggestion(raw_text)
+        except PromptAssistantOutputError as exc:
+            reason = str(exc)
+            n = num_new_tokens
+            max_tokens = self.max_new_tokens
+            truncated = n >= max_tokens
+            logger.warning(
+                "Qwen output invalid: %s | new_tokens=%d/%d truncated=%s | tail=%r",
+                reason,
+                n,
+                max_tokens,
+                truncated,
+                raw_text[-300:],
+            )
+            if truncated:
+                raise PromptAssistantOutputError(
+                    f"{reason} (output truncated at max_new_tokens={max_tokens})"
+                ) from exc
+            raise
 
     def vram_report(self) -> dict[str, float]:
         """Report GPU VRAM usage in gigabytes, or empty dict if CUDA is unavailable."""
