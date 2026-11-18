@@ -46,6 +46,7 @@ CSV_FIELDNAMES = [
     "alternative_prompts",
     "artwork_box",
     "needs_clarification",
+    "scope",
     "a_text_num_candidates",
     "a_text_top1_score",
     "a_text_top1_rank_score",
@@ -88,6 +89,7 @@ class ImageEvalResult:
     alternative_prompts: List[str] = None
     artwork_box: Optional[List[int]] = None
     needs_clarification: bool = False
+    scope: str = ""
     assistant_error: str = ""
     configs: Dict[str, ConfigMetrics] = None
 
@@ -341,6 +343,7 @@ def write_results_csv(
                 "alternative_prompts": sanitize_text(json.dumps(r.alternative_prompts), token),
                 "artwork_box": json.dumps(r.artwork_box) if r.artwork_box else "",
                 "needs_clarification": str(r.needs_clarification),
+                "scope": sanitize_text(r.scope, token),
             }
             for cfg in CONFIG_KEYS:
                 metrics = r.configs.get(cfg, ConfigMetrics())
@@ -388,6 +391,7 @@ def write_index_html(
           <div class="col-info">
             <div><strong>Box:</strong> {html.escape(box_text)}</div>
             <div><strong>Prompt:</strong> {html.escape(r.sam_prompt or "(none)")}</div>
+            <div><strong>Scope:</strong> {html.escape(r.scope or "None")}</div>
           </div>
         </div>
         """
@@ -447,7 +451,7 @@ def write_index_html(
               <strong>{html.escape(r.image_name)}</strong>
               {clarify_badge}
             </div>
-            <div class="row-sub">SAM Prompt: <em>{html.escape(r.sam_prompt or 'None')}</em></div>
+            <div class="row-sub">SAM Prompt: <em>{html.escape(r.sam_prompt or 'None')}</em> &bull; Scope: <em>{html.escape(r.scope or 'None')}</em></div>
           </div>
           <div class="row-grid">
             {col1_html}
@@ -751,6 +755,7 @@ def run_evaluation(
     session: Optional[requests.Session] = None,
     retry_delay_s: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    reuse_results: Optional[Path | str] = None,
 ) -> List[ImageEvalResult]:
     """Execute the full evaluation pipeline over images in images_dir."""
     if not token or not token.strip():
@@ -762,6 +767,55 @@ def run_evaluation(
 
     if not images_dir.is_dir():
         raise FileNotFoundError(f"Images directory not found: {images_dir}")
+
+    reuse_lookup: Optional[Dict[str, dict]] = None
+    if reuse_results is not None:
+        reuse_path = Path(reuse_results)
+        if not reuse_path.is_file():
+            raise FileNotFoundError(f"Reuse results file not found: {reuse_path}")
+        reuse_lookup = {}
+        with open(reuse_path, mode="r", encoding="utf-8", errors="replace") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                img_key = row.get("image", "").strip()
+                if not img_key:
+                    continue
+                alt_raw = row.get("alternative_prompts", "")
+                alt_list: List[str] = []
+                if alt_raw:
+                    try:
+                        parsed_alts = json.loads(alt_raw)
+                        if isinstance(parsed_alts, list):
+                            alt_list = [str(x) for x in parsed_alts]
+                        elif isinstance(parsed_alts, str):
+                            alt_list = [parsed_alts]
+                    except Exception:
+                        alt_list = [alt_raw]
+
+                box_raw = row.get("artwork_box", "")
+                box_parsed: Optional[List[int]] = None
+                if box_raw and box_raw.strip():
+                    try:
+                        b = json.loads(box_raw)
+                        if isinstance(b, (list, tuple)) and len(b) == 4:
+                            box_parsed = [int(round(float(x))) for x in b]
+                    except Exception:
+                        box_parsed = None
+
+                nc_raw = row.get("needs_clarification", "").strip().lower()
+                needs_clarification = nc_raw in ("true", "1", "yes")
+
+                scope_val = row.get("scope", "").strip() if "scope" in row else ""
+
+                entry = {
+                    "sam_prompt": row.get("sam_prompt", "").strip(),
+                    "alternative_prompts": alt_list,
+                    "artwork_box": box_parsed,
+                    "needs_clarification": needs_clarification,
+                    "scope": scope_val,
+                }
+                reuse_lookup[img_key] = entry
+                reuse_lookup[Path(img_key).name] = entry
 
     all_images = sorted(
         [p for p in images_dir.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS],
@@ -776,12 +830,15 @@ def run_evaluation(
     eval_results: List[ImageEvalResult] = []
 
     for img_idx, img_path in enumerate(all_images):
+        if reuse_lookup is not None and img_path.name not in reuse_lookup:
+            logger.info("Image %s missing from reuse CSV; skipping image", img_path.name)
+            continue
+
         stem = img_path.stem
         img_out_dir = out_dir / stem
         img_out_dir.mkdir(parents=True, exist_ok=True)
 
         res = ImageEvalResult(image_name=img_path.name, stem=stem)
-        eval_results.append(res)
 
         logger.info("[%d/%d] Processing image %s", img_idx + 1, len(all_images), img_path.name)
 
@@ -792,46 +849,59 @@ def run_evaluation(
         except Exception as exc:
             logger.error("Failed to read image %s: %s", img_path.name, exc)
             res.assistant_error = f"Cannot open image: {exc}"
+            eval_results.append(res)
             continue
 
         raw_bytes = img_path.read_bytes()
 
-        # Step 1: Call assistant ONCE
-        sug_dict, asst_err = call_assistant_once(
-            sess,
-            base_url,
-            token,
-            img_path,
-            raw_bytes,
-            user_request=user_request,
-        )
-
-        if asst_err:
-            res.assistant_error = asst_err
-            for cfg in CONFIG_KEYS:
-                res.configs[cfg].error = f"Assistant failed: {asst_err}"
-            logger.warning("Assistant failed for %s: %s", img_path.name, asst_err)
-            continue
-
-        sam_prompt = str(sug_dict.get("sam_prompt") or "").strip()
-        alt_prompts = sug_dict.get("alternative_prompts") or []
-        if isinstance(alt_prompts, str):
-            alt_prompts = [alt_prompts]
-        artwork_box = sug_dict.get("artwork_box")
-        if isinstance(artwork_box, (list, tuple)) and len(artwork_box) == 4:
-            try:
-                artwork_box = [int(round(float(x))) for x in artwork_box]
-            except (ValueError, TypeError):
-                artwork_box = None
+        # Step 1: Call assistant ONCE (or reuse previous results)
+        if reuse_lookup is not None:
+            reused = reuse_lookup[img_path.name]
+            sam_prompt = reused["sam_prompt"]
+            alt_prompts = reused["alternative_prompts"]
+            artwork_box = reused["artwork_box"]
+            needs_clarification = reused["needs_clarification"]
+            scope = reused["scope"]
         else:
-            artwork_box = None
+            sug_dict, asst_err = call_assistant_once(
+                sess,
+                base_url,
+                token,
+                img_path,
+                raw_bytes,
+                user_request=user_request,
+            )
 
-        needs_clarification = bool(sug_dict.get("needs_clarification", False))
+            if asst_err:
+                res.assistant_error = asst_err
+                for cfg in CONFIG_KEYS:
+                    res.configs[cfg].error = f"Assistant failed: {asst_err}"
+                logger.warning("Assistant failed for %s: %s", img_path.name, asst_err)
+                eval_results.append(res)
+                continue
+
+            sam_prompt = str(sug_dict.get("sam_prompt") or "").strip()
+            alt_prompts = sug_dict.get("alternative_prompts") or []
+            if isinstance(alt_prompts, str):
+                alt_prompts = [alt_prompts]
+            artwork_box = sug_dict.get("artwork_box")
+            if isinstance(artwork_box, (list, tuple)) and len(artwork_box) == 4:
+                try:
+                    artwork_box = [int(round(float(x))) for x in artwork_box]
+                except (ValueError, TypeError):
+                    artwork_box = None
+            else:
+                artwork_box = None
+
+            needs_clarification = bool(sug_dict.get("needs_clarification", False))
+            scope = str(sug_dict.get("scope") or "").strip()
 
         res.sam_prompt = sam_prompt
         res.alternative_prompts = list(alt_prompts)
         res.artwork_box = artwork_box
         res.needs_clarification = needs_clarification
+        res.scope = scope
+        eval_results.append(res)
 
         # Save VLM box overlay if artwork_box present
         if artwork_box is not None:
@@ -890,6 +960,8 @@ def run_evaluation(
         }
         if artwork_box is not None:
             b_data["artwork_box"] = json.dumps(artwork_box)
+        if res.scope:
+            b_data["scope"] = res.scope
 
         zip_bytes_b, err_b = call_sam_with_retry(
             sess,
@@ -919,6 +991,8 @@ def run_evaluation(
         }
         if artwork_box is not None:
             c_data["artwork_box"] = json.dumps(artwork_box)
+        if res.scope:
+            c_data["scope"] = res.scope
 
         zip_bytes_c, err_c = call_sam_with_retry(
             sess,
@@ -972,6 +1046,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional maximum number of images to process",
     )
+    parser.add_argument(
+        "--reuse-results",
+        type=Path,
+        default=None,
+        help="Path to previous results.csv to reuse assistant outputs without calling assistant",
+    )
     return parser
 
 
@@ -1000,6 +1080,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             threshold=args.threshold,
             user_request=args.request,
             limit=args.limit,
+            reuse_results=args.reuse_results,
         )
     except Exception as exc:
         safe_msg = sanitize_text(str(exc), token)

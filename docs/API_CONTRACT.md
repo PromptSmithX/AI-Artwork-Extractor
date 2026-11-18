@@ -98,9 +98,10 @@ Runs multi-prompt segmentation with VLM artwork box exemplars on a single SAM 3 
 | `artwork_box` | str (JSON) | no | optional JSON `[x1, y1, x2, y2]` in 0..1000 relative coordinates; invalid raises 422 |
 | `confidence_threshold` | float | no | default = server `DEFAULT_CONFIDENCE_THRESHOLD` (0.35), range (0,1] |
 | `export_profile` | str | no | `lean` (default) / `full` — see §2 |
+| `scope` | str | no | optional scope in `{"entire_patch", "inner_artwork", "individual_decoration", "unknown"}`; invalid raises 422 |
 
 200 → `application/zip` (`Content-Disposition: attachment; filename="result.zip"`).
-Uses the same ZIP format that the web app already parses. `metadata.json` uses mode string `"auto"`, includes top-level `auto` block `{prompts, artwork_box, box_cxcywh_norm}`, and orders candidates by `rank_score` descending with per-candidate metadata fields: `rank_score`, `sources`, and `inside_box_ratio`.
+Uses the same ZIP format that the web app already parses. `metadata.json` uses mode string `"auto"`, includes top-level `auto` block `{prompts, artwork_box, box_cxcywh_norm, scope}`, and orders candidates by `rank_score` descending with per-candidate metadata fields: `rank_score`, `sources`, `inside_box_ratio`, and `box_fill_ratio`.
 
 ---
 

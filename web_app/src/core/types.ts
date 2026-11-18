@@ -52,12 +52,14 @@ export interface CandidateMeta {
   rank_score?: number | null
   sources?: string[] | null
   inside_box_ratio?: number | null
+  box_fill_ratio?: number | null
 }
 
 export interface AutoSegmentMetadata {
   prompts: string[]
   artwork_box?: [number, number, number, number] | number[] | null
   box_cxcywh_norm?: [number, number, number, number] | number[] | null
+  scope?: string | null
 }
 
 export interface SegmentMetadata {
@@ -117,6 +119,7 @@ export interface SegmentAutoRequest {
   confidenceThreshold?: number
   /** Default 'lean' (server default). */
   exportProfile?: ExportProfile
+  scope?: string
 }
 
 export interface SuggestRequest {
