@@ -11,7 +11,7 @@ from server_reference.prompt_assistant_common import (
 )
 from server_reference.schemas import ScopePreference
 
-EXPECTED_SYSTEM_PROMPT_SHA256 = "6fc066a60983e140d98127c953ec65ffaa20242764feaad31d9aea8340006933"
+EXPECTED_SYSTEM_PROMPT_SHA256 = "a6d60910a58ffe6b1cb698f87493f262eebf643407fc9aba17a07a4901c5df4c"
 
 
 def test_system_prompt_sha256():
@@ -35,6 +35,7 @@ def test_system_prompt_verbatim():
     assert '"target_description": "Vietnamese, one sentence: what will be cut out and its scope"' in SYSTEM_PROMPT
     assert '"scope": "entire_patch | inner_artwork | individual_decoration | unknown"' in SYSTEM_PROMPT
     assert '"sam_prompt": "English, 1-4 words"' in SYSTEM_PROMPT
+    assert '"artwork_box": [x1, y1, x2, y2]' in SYSTEM_PROMPT
 
 
 def test_build_user_message_auto_scope():

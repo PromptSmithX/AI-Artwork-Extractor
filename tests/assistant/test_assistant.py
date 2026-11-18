@@ -54,7 +54,7 @@ def test_init_defaults():
     assert asst.loaded is False
     assert asst.min_free_vram_gb == 5.0
     assert asst.max_image_side == 768
-    assert asst.max_new_tokens == 160
+    assert asst.max_new_tokens == 224
     assert asst.device == "cuda"
     assert asst.last_error == ""
 

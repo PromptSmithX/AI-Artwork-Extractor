@@ -27,6 +27,8 @@ class FakeSam3Engine:
         self.device = device
         self.confidence_threshold = confidence_threshold
         self._loaded: bool = True
+        self.set_image_call_count: int = 0
+        self.multi_calls: list[dict[str, Any]] = []
 
     def load(self) -> None:
         """Mark as loaded."""
@@ -120,6 +122,44 @@ class FakeSam3Engine:
 
         raise ValueError(f"Unknown mode: {mode}")
 
+    def segment_multi(
+        self,
+        image: PIL.Image.Image,
+        prompts: list[str],
+        box_cxcywh_norm: Optional[List[float]] = None,
+        threshold: Optional[float] = None,
+    ) -> list[tuple[str, SegResult]]:
+        """Deterministic fake multi-prompt segmentation for testing."""
+        if not self._loaded:
+            raise RuntimeError("FakeSam3Engine is not loaded.")
+
+        self.set_image_call_count += 1
+        self.multi_calls.append({
+            "image_size": (image.width, image.height),
+            "prompts": list(prompts),
+            "box_cxcywh_norm": box_cxcywh_norm,
+            "threshold": threshold,
+        })
+
+        results: list[tuple[str, SegResult]] = []
+        for prompt in prompts:
+            p_clean = prompt.strip() if prompt else ""
+            if not p_clean:
+                continue
+            seg_res = self.segment(image, mode=Mode.TEXT, prompt=p_clean, threshold=threshold)
+            results.append((p_clean, seg_res))
+
+        if box_cxcywh_norm is not None:
+            box_res = self.segment(
+                image,
+                mode=Mode.BOX,
+                bbox_cxcywh_norm=box_cxcywh_norm,
+                threshold=threshold,
+            )
+            results.append(("[box]", box_res))
+
+        return results
+
 
 class FakePromptAssistant:
     """Deterministic fake prompt assistant for testing."""
@@ -175,6 +215,7 @@ class FakePromptAssistant:
                 sam_prompt="patch",
                 alternative_prompts=["embroidered patch", "badge"],
                 location_hint="front center panel",
+                artwork_box=[200, 200, 800, 800],
                 needs_clarification=False,
                 clarification_question="",
                 reason="Tự động chọn artwork chính từ hình ảnh",
@@ -186,6 +227,7 @@ class FakePromptAssistant:
             sam_prompt="embroidered fabric patch",
             alternative_prompts=["fabric patch", "embroidered logo patch"],
             location_hint="front center panel",
+            artwork_box=[200, 200, 800, 800],
             needs_clarification=False,
             clarification_question="",
             reason="Extracted candidate patch based on user request",

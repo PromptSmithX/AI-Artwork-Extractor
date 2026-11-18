@@ -62,7 +62,7 @@ Fields:
 | `user_request` | str | yes | usually Vietnamese, non-empty, ≤ 1000 chars |
 | `scope_preference` | str | no | `auto` (default) / `entire_patch` / `inner_artwork` / `individual_decoration` |
 
-200 → `PromptSuggestion` JSON (plan §4.4). **`sam_prompt` and every `alternative_prompts` item must be short
+200 → `PromptSuggestion` JSON (plan §4.4). Includes optional `artwork_box: [x1, y1, x2, y2]` in 0..1000 relative coordinates (null if missing or invalid). **`sam_prompt` and every `alternative_prompts` item must be short
 English noun phrases** (SAM 3 only understands English) even when the request is Vietnamese;
 `target_description`, `reason`, `clarification_question` may be Vietnamese. The assistant treats a non-ASCII
 `sam_prompt` as invalid output (retry once), and drops non-ASCII alternatives. 503 → assistant unavailable (not loaded / OOM / disabled);
@@ -85,6 +85,22 @@ Zero candidates is still 200 with `num_candidates: 0` (UI shows "no candidate").
 Only the top `max_candidates` (server config, default 12) by score are exported; `num_candidates_total`
 holds how many SAM 3 returned. PNGs use fast compression (`compress_level=1`) and the ZIP uses `ZIP_STORED`
 (PNG is already compressed) to keep large images fast over the tunnel.
+
+---
+
+### `POST /api/v1/segment/auto` (multipart/form-data)
+Runs multi-prompt segmentation with VLM artwork box exemplars on a single SAM 3 image encoding, dedupes candidates across prompts, ranks candidates by overlap with the artwork box, and synthesizes union candidates for multi-part artwork.
+
+| field | type | required | notes |
+|---|---|---|---|
+| `image` | file | yes | original image (JPG/JPEG/PNG/WebP, max 20MB) |
+| `prompts` | str (JSON) | yes | JSON array of 1..4 non-empty ASCII strings, each ≤ 64 chars (deduplicated) |
+| `artwork_box` | str (JSON) | no | optional JSON `[x1, y1, x2, y2]` in 0..1000 relative coordinates; invalid raises 422 |
+| `confidence_threshold` | float | no | default = server `DEFAULT_CONFIDENCE_THRESHOLD` (0.35), range (0,1] |
+| `export_profile` | str | no | `lean` (default) / `full` — see §2 |
+
+200 → `application/zip` (`Content-Disposition: attachment; filename="result.zip"`).
+Uses the same ZIP format that the web app already parses. `metadata.json` uses mode string `"auto"`, includes top-level `auto` block `{prompts, artwork_box, box_cxcywh_norm}`, and orders candidates by `rank_score` descending with per-candidate metadata fields: `rank_score`, `sources`, and `inside_box_ratio`.
 
 ---
 
@@ -353,13 +369,30 @@ class Sam3Engine:
     def loaded(self) -> bool
     def segment(self, image: PIL.Image.Image, mode: Mode, prompt: str | None,
                 bbox_cxcywh_norm: list[float] | None, threshold: float | None = None) -> SegResult
+    def segment_multi(self, image: PIL.Image.Image, prompts: list[str],
+                      box_cxcywh_norm: list[float] | None = None,
+                      threshold: float | None = None) -> list[tuple[str, SegResult]]
+
+# auto_rank.py
+@dataclass
+class RankedCandidates:
+    masks: np.ndarray        # bool [N, H, W]
+    boxes_xyxy: np.ndarray   # float32 [N, 4]
+    sam_scores: np.ndarray   # float32 [N]
+    rank_scores: np.ndarray  # float32 [N]
+    sources: list[list[str]]
+    inside_box_ratios: list[float | None]
+
+def box_1000_to_cxcywh_norm(box: list[int] | tuple[int, ...], pad: float = 0.05) -> list[float]: ...
+def rank_candidates(results: list[tuple[str, SegResult]], image_size: tuple[int, int] | list[int],
+                    artwork_box_1000: list[int] | None = None, max_candidates: int = 12) -> RankedCandidates: ...
 
 # qwen_prompt_assistant.py
 class PromptAssistantUnavailable(RuntimeError): ...
 class PromptAssistantOutputError(RuntimeError): ...
 class QwenPromptAssistant:
     def __init__(self, model_id="Qwen/Qwen3-VL-4B-Instruct", enabled=True,
-                 min_free_vram_gb=5.0, max_image_side=768, max_new_tokens=160): ...
+                 min_free_vram_gb=5.0, max_image_side=768, max_new_tokens=224): ...
     available: bool
     loaded: bool
     def load(self) -> None

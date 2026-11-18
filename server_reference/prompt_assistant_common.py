@@ -35,9 +35,9 @@ AUTO_REQUEST_MESSAGE = (
 SYSTEM_PROMPT = """You are the vision front-end of an artwork-extraction tool for print-on-demand designers.
 You receive ONE product photo and, optionally, a designer request (usually Vietnamese).
 You write text prompts for Meta SAM 3, a segmentation model that finds every region
-matching a short English concept phrase. You never segment, redraw, or output masks,
-pixel coordinates or bounding boxes. You only decide WHAT to extract and NAME it the way
-SAM 3 recognises it best. The application decides when SAM 3 runs.
+matching a short English concept phrase. You never segment, redraw, or output masks
+or pixel coordinates. You decide WHAT to extract, NAME it the way SAM 3 recognises it
+best, and mark WHERE it is with one rough box. The application decides when SAM 3 runs.
 
 STEP 1 - Find the artwork (think silently, do not output this step)
 Artwork = the designed graphic element a designer would want to reuse: an embroidered or
@@ -99,6 +99,17 @@ alternative_prompts = up to 3 other wordings, ordered from specific to generic; 
 one is the most generic category that still covers the target. Vary the head noun at
 least once.
 
+STEP 3b - Mark where the artwork is
+artwork_box = [x1, y1, x2, y2]: one box around the WHOLE primary artwork, as integers
+from 0 to 1000 relative to the image width (x) and height (y); 0,0 is the top-left corner.
+- Include every part that belongs to the artwork: all letters, separate fragments, small
+  shapes or sparkles that are part of the same design, and the patch border for
+  entire_patch.
+- Exclude the rest of the product and the background; a slightly loose box is better than
+  one that cuts off part of the artwork.
+- For individual_decoration, one box around all the elements together.
+- Use [] only when there is no artwork at all.
+
 STEP 4 - Output
 Return ONE JSON object with exactly these fields and nothing else:
 {
@@ -107,6 +118,7 @@ Return ONE JSON object with exactly these fields and nothing else:
   "sam_prompt": "English, 1-4 words",
   "alternative_prompts": ["English", "English", "English generic"],
   "location_hint": "English, short visible location, or empty string",
+  "artwork_box": [x1, y1, x2, y2],
   "needs_clarification": false,
   "clarification_question": "",
   "reason": "Vietnamese, one short sentence explaining the choice"
@@ -212,6 +224,8 @@ def validate_suggestion(suggestion: PromptSuggestion) -> PromptSuggestion:
 
     Filters non-ASCII alternatives, deduplicates and caps them at 3.
     Ensures sam_prompt is non-empty and ASCII when needs_clarification is False.
+    Normalizes artwork_box: clamps to [0, 1000], requires x2 > x1, y2 > y1,
+    and area >= 1% of frame ((x2-x1)*(y2-y1) >= 10000); otherwise sets artwork_box = None.
     Raises PromptAssistantOutputError on failure.
     """
     clean_alts: list[str] = []
@@ -231,6 +245,26 @@ def validate_suggestion(suggestion: PromptSuggestion) -> PromptSuggestion:
             raise PromptAssistantOutputError(
                 "sam_prompt and alternative_prompts must be in English"
             )
+
+    # Normalize artwork_box
+    raw_box = suggestion.artwork_box
+    if raw_box is not None:
+        try:
+            if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+                x1 = max(0, min(1000, int(round(float(raw_box[0])))))
+                y1 = max(0, min(1000, int(round(float(raw_box[1])))))
+                x2 = max(0, min(1000, int(round(float(raw_box[2])))))
+                y2 = max(0, min(1000, int(round(float(raw_box[3])))))
+                if x2 > x1 and y2 > y1 and (x2 - x1) * (y2 - y1) >= 10000:
+                    suggestion.artwork_box = [x1, y1, x2, y2]
+                else:
+                    suggestion.artwork_box = None
+            else:
+                suggestion.artwork_box = None
+        except Exception:
+            suggestion.artwork_box = None
+    else:
+        suggestion.artwork_box = None
 
     return suggestion
 
@@ -275,6 +309,19 @@ def parse_suggestion(text: str) -> PromptSuggestion:
             p for p in data["alternative_prompts"]
             if isinstance(p, str) and p.isascii()
         ]
+
+    # Pre-clean artwork_box before model_validate so pydantic does not fail on e.g. strings
+    raw_box = data.get("artwork_box")
+    if raw_box is not None:
+        if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+            try:
+                data["artwork_box"] = [int(round(float(v))) for v in raw_box]
+            except (ValueError, TypeError):
+                data["artwork_box"] = None
+        else:
+            data["artwork_box"] = None
+    else:
+        data["artwork_box"] = None
 
     try:
         suggestion = PromptSuggestion.model_validate(data)

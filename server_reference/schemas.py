@@ -9,7 +9,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import List, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class Mode(str, Enum):
@@ -40,9 +40,22 @@ class PromptSuggestion(BaseModel):
     sam_prompt: str = ""
     alternative_prompts: List[str] = Field(default_factory=list, max_length=3)
     location_hint: str = ""
+    artwork_box: Optional[List[int]] = None
     needs_clarification: bool = False
     clarification_question: str = ""
     reason: str = ""
+
+    @field_validator("artwork_box", mode="before")
+    @classmethod
+    def _clean_artwork_box(cls, v):
+        if v is None:
+            return None
+        if isinstance(v, (list, tuple)) and len(v) == 4:
+            try:
+                return [int(round(float(x))) for x in v]
+            except (ValueError, TypeError):
+                return None
+        return None
 
     @field_validator("alternative_prompts", mode="before")
     @classmethod
@@ -78,6 +91,8 @@ class HealthResponse(BaseModel):
 
 
 class CandidateMeta(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     id: int
     score: float
     bbox_xyxy_px: List[float] = Field(..., min_length=4, max_length=4)
@@ -90,11 +105,16 @@ class CandidateMeta(BaseModel):
         default_factory=dict,
         description="Relative names inside result/: mask, overlay, cutout, cutout_crop (may be absent if mask empty)",
     )
+    rank_score: Optional[float] = None
+    sources: Optional[List[str]] = None
+    inside_box_ratio: Optional[float] = None
 
 
 class SegmentMetadata(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     prompt: str = ""
-    mode: Mode
+    mode: Mode | str
     bbox_input: Optional[List[float]] = Field(
         default=None, description="Normalized [cx, cy, w, h] as received, or null for text mode"
     )
@@ -112,6 +132,7 @@ class SegmentMetadata(BaseModel):
         description="Candidates SAM 3 returned before the top-N max_candidates cut (>= num_candidates)",
     )
     candidates: List[CandidateMeta] = Field(default_factory=list)
+    auto: Optional[dict] = None
 
 
 class ErrorResponse(BaseModel):

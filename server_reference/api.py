@@ -23,12 +23,13 @@ from fastapi.responses import JSONResponse
 import numpy as np
 from PIL import Image, ImageOps
 
+from server_reference.auto_rank import box_1000_to_cxcywh_norm, rank_candidates
 from server_reference.errors import PromptAssistantOutputError, PromptAssistantUnavailable
 from server_reference.image_export import build_dewarp_zip, build_matte_zip, build_result_zip
 from server_reference.postprocess.matting_engine import MattingNotLoadedError, MattingOOMError
 from server_reference.postprocess.postprocess_pipeline import run_dewarp, run_matte
 from server_reference.postprocess.trimap_generator import EmptyMaskError
-from server_reference.sam3_engine import gpu_name
+from server_reference.sam3_engine import SegResult, gpu_name
 from server_reference.schemas import HealthResponse, Mode, PromptSuggestion, ScopePreference
 
 if TYPE_CHECKING:
@@ -347,6 +348,203 @@ def create_app(
             raise
         except Exception:
             logger.exception("Unexpected error during segmentation inference")
+            raise HTTPException(status_code=500, detail="Internal server error")
+        finally:
+            lock.release()
+
+    @app.post("/api/v1/segment/auto")
+    def segment_auto(
+        image: UploadFile = File(...),
+        prompts: str = Form(...),
+        artwork_box: Optional[str] = Form(None),
+        confidence_threshold: Optional[float] = Form(None),
+        export_profile: Optional[str] = Form("lean"),
+        _: None = Depends(verify_auth),
+    ) -> Response:
+        """Run multi-prompt and box SAM 3 segmentation with ranking."""
+        if sam_engine is None or not getattr(sam_engine, "loaded", False):
+            raise HTTPException(status_code=503, detail="SAM 3 engine is not loaded")
+
+        # Validate export_profile
+        profile_clean = (export_profile or "lean").strip().lower()
+        if profile_clean not in ("lean", "full"):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid export_profile '{profile_clean}'. Allowed: ['full', 'lean']",
+            )
+
+        # Validate prompts (JSON array of 1..4 non-empty ASCII strings, each <= 64 chars; dedupe)
+        if not prompts or not prompts.strip():
+            raise HTTPException(status_code=422, detail="prompts is required and cannot be empty")
+
+        try:
+            raw_prompts = json.loads(prompts)
+        except Exception:
+            raise HTTPException(status_code=422, detail="prompts must be a valid JSON array")
+
+        if not isinstance(raw_prompts, list):
+            raise HTTPException(status_code=422, detail="prompts must be a JSON array")
+
+        if len(raw_prompts) == 0:
+            raise HTTPException(status_code=422, detail="prompts must contain at least 1 prompt")
+
+        if len(raw_prompts) > 4:
+            raise HTTPException(status_code=422, detail="prompts array cannot exceed 4 items")
+
+        clean_prompts: list[str] = []
+        for idx, p in enumerate(raw_prompts):
+            if not isinstance(p, str):
+                raise HTTPException(status_code=422, detail=f"Prompt at index {idx} must be a string")
+            p_str = p.strip()
+            if not p_str:
+                raise HTTPException(status_code=422, detail=f"Prompt at index {idx} cannot be empty")
+            if not p_str.isascii():
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Prompt at index {idx} must contain only ASCII characters",
+                )
+            if len(p_str) > 64:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Prompt at index {idx} exceeds maximum length of 64 characters",
+                )
+            if p_str not in clean_prompts:
+                clean_prompts.append(p_str)
+
+        if len(clean_prompts) < 1 or len(clean_prompts) > 4:
+            raise HTTPException(status_code=422, detail="prompts must contain between 1 and 4 unique prompts")
+
+        # Validate artwork_box (optional JSON [x1, y1, x2, y2] in 0..1000)
+        parsed_box_1000: Optional[list[int]] = None
+        box_cxcywh_norm: Optional[list[float]] = None
+        if artwork_box is not None and artwork_box.strip():
+            try:
+                raw_box = json.loads(artwork_box)
+            except Exception:
+                raise HTTPException(status_code=422, detail="artwork_box must be a valid JSON array")
+
+            if raw_box is not None:
+                if not isinstance(raw_box, (list, tuple)) or len(raw_box) != 4:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="artwork_box must be an array of 4 numbers [x1, y1, x2, y2]",
+                    )
+                try:
+                    coords = [int(round(float(v))) for v in raw_box]
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=422, detail="artwork_box values must be numeric")
+
+                x1, y1, x2, y2 = coords
+                if not (0 <= x1 <= 1000 and 0 <= y1 <= 1000 and 0 <= x2 <= 1000 and 0 <= y2 <= 1000):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="artwork_box coordinates must be within [0, 1000]",
+                    )
+                if not (x2 > x1 and y2 > y1):
+                    raise HTTPException(status_code=422, detail="artwork_box must satisfy x2 > x1 and y2 > y1")
+                parsed_box_1000 = [x1, y1, x2, y2]
+                box_cxcywh_norm = box_1000_to_cxcywh_norm(parsed_box_1000)
+
+        # Validate confidence_threshold
+        if confidence_threshold is not None:
+            if not (0.0 < confidence_threshold <= 1.0):
+                raise HTTPException(status_code=422, detail="confidence_threshold must be in (0, 1]")
+            threshold_val = float(confidence_threshold)
+        else:
+            threshold_val = default_threshold
+
+        # Validate image upload
+        img = _read_and_validate_image(image, max_upload_mb)
+
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            export_image = img.convert("RGBA")
+        else:
+            export_image = img.convert("RGB")
+        engine_image = export_image.convert("RGB")
+
+        # Acquire lock non-blocking
+        if not lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="busy")
+
+        t0 = time.perf_counter()
+        try:
+            results = sam_engine.segment_multi(
+                engine_image,
+                prompts=clean_prompts,
+                box_cxcywh_norm=box_cxcywh_norm,
+                threshold=threshold_val,
+            )
+            infer_ms = max(1, int((time.perf_counter() - t0) * 1000))
+
+            t_rank_start = time.perf_counter()
+            ranked = rank_candidates(
+                results,
+                image_size=(engine_image.width, engine_image.height),
+                artwork_box_1000=parsed_box_1000,
+                max_candidates=max_candidates,
+            )
+            rank_ms = max(0, int((time.perf_counter() - t_rank_start) * 1000))
+
+            seg_res = SegResult(
+                masks=ranked.masks,
+                boxes_xyxy=ranked.boxes_xyxy,
+                scores=ranked.sam_scores,
+            )
+            candidate_extra = [
+                {
+                    "rank_score": float(r),
+                    "sources": s,
+                    "inside_box_ratio": float(ib) if ib is not None else None,
+                }
+                for r, s, ib in zip(ranked.rank_scores, ranked.sources, ranked.inside_box_ratios)
+            ]
+            auto_meta = {
+                "prompts": clean_prompts,
+                "artwork_box": parsed_box_1000,
+                "box_cxcywh_norm": box_cxcywh_norm,
+            }
+
+            t_export_start = time.perf_counter()
+            zip_bytes = build_result_zip(
+                export_image,
+                seg_res,
+                prompt=", ".join(clean_prompts),
+                mode="auto",
+                bbox_input=box_cxcywh_norm,
+                threshold=threshold_val,
+                elapsed_ms=infer_ms + rank_ms,
+                max_candidates=max_candidates,
+                export_profile=profile_clean,
+                overlay_max_side=overlay_max_side,
+                order_scores=ranked.rank_scores,
+                candidate_extra=candidate_extra,
+                auto_meta=auto_meta,
+            )
+            export_ms = max(0, int((time.perf_counter() - t_export_start) * 1000))
+
+            # Safe logging like /segment (prompts, counts, timings; never images or tokens)
+            logger.info(
+                "segment_auto finished: prompts=%r profile=%s infer_ms=%d rank_ms=%d export_ms=%d zip_bytes=%d num_candidates_total=%d",
+                clean_prompts,
+                profile_clean,
+                infer_ms,
+                rank_ms,
+                export_ms,
+                len(zip_bytes),
+                len(ranked.rank_scores),
+            )
+
+            return Response(
+                content=zip_bytes,
+                media_type="application/zip",
+                headers={"Content-Disposition": 'attachment; filename="result.zip"'},
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("Unexpected error during auto segmentation inference")
             raise HTTPException(status_code=500, detail="Internal server error")
         finally:
             lock.release()
