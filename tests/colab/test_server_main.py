@@ -4,6 +4,7 @@ Tests run on CPU without requiring GPU, torch, or external network access.
 """
 from __future__ import annotations
 
+from pathlib import Path
 import subprocess
 import threading
 from typing import Any
@@ -111,6 +112,25 @@ def test_build_assistant_handles_unavailable_gracefully() -> None:
         assistant = build_assistant(enabled=True)
         assert assistant is not None
         mock_load.assert_called_once()
+
+
+def test_build_assistant_default_max_new_tokens() -> None:
+    """build_assistant default yields max_new_tokens == 448."""
+    assistant = build_assistant(enabled=False)
+    assert assistant.max_new_tokens == 448
+
+
+def test_build_assistant_honours_explicit_max_new_tokens() -> None:
+    """build_assistant honours explicit max_new_tokens parameter."""
+    assistant = build_assistant(enabled=False, max_new_tokens=256)
+    assert assistant.max_new_tokens == 256
+
+
+def test_server_main_source_has_no_hardcoded_160() -> None:
+    """Repo-wide guard test that server_main.py source does not contain max_new_tokens=160."""
+    server_main_path = Path(__file__).resolve().parent.parent.parent / "colab" / "server_main.py"
+    source = server_main_path.read_text(encoding="utf-8")
+    assert "max_new_tokens=160" not in source
 
 
 def test_start_cloudflared_download_failure() -> None:
