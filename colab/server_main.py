@@ -38,6 +38,7 @@ def build_assistant(
     enabled: bool = True,
     min_free_vram_gb: float = 5.0,
     device: str = "cuda",
+    max_new_tokens: int = 448,
 ) -> Any:
     """Build and optionally load QwenPromptAssistant in 4-bit mode.
 
@@ -60,7 +61,7 @@ def build_assistant(
         enabled=enabled,
         min_free_vram_gb=min_free_vram_gb,
         max_image_side=768,
-        max_new_tokens=160,
+        max_new_tokens=max_new_tokens,
         device=device,
     )
     if enabled:

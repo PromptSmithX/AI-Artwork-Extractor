@@ -204,6 +204,7 @@ def test_single_config_cell_and_no_reassignments(notebook_data: Dict[str, Any]) 
     config_vars = [
         "ENABLE_QWEN",
         "QWEN_MIN_FREE_VRAM_GB",
+        "QWEN_MAX_NEW_TOKENS",
         "USE_DRIVE_CACHE",
         "MAX_UPLOAD_MB",
         "DEFAULT_THRESHOLD",
@@ -440,6 +441,25 @@ def test_config_cell_default_values(notebook_data: Dict[str, Any]) -> None:
     assert "VITMATTE_MAX_SIDE = 1536" in config_text
     assert "VITMATTE_MIN_FREE_VRAM_GB = 1.5" in config_text
     assert "MAX_POSTPROCESS_SIDE = 4096" in config_text
+    assert "QWEN_MAX_NEW_TOKENS = 448" in config_text
+
+
+def test_notebook_config_and_passes_qwen_max_new_tokens(notebook_data: Dict[str, Any]) -> None:
+    """Verify notebook contains QWEN_MAX_NEW_TOKENS = 448 and passes it to build_assistant."""
+    code_cells = [c for c in notebook_data["cells"] if c.get("cell_type") == "code"]
+    config_text = "".join(code_cells[1].get("source", []))
+    assert "QWEN_MAX_NEW_TOKENS = 448" in config_text
+    assert 'print(f"  QWEN_MAX_NEW_TOKENS   : {QWEN_MAX_NEW_TOKENS}")' in config_text
+
+    # Verify Qwen section passes QWEN_MAX_NEW_TOKENS to server_main.build_assistant
+    qwen_cell = None
+    for c in code_cells:
+        text = "".join(c.get("source", []))
+        if "server_main.build_assistant" in text and "Qwen/Qwen3-VL-4B-Instruct" in text:
+            qwen_cell = text
+            break
+    assert qwen_cell is not None, "Qwen load cell not found in notebook"
+    assert "max_new_tokens=QWEN_MAX_NEW_TOKENS" in qwen_cell
 
 
 def test_uvicorn_cell_includes_postprocess_kwargs(notebook_data: Dict[str, Any]) -> None:
