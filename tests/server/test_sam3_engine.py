@@ -47,13 +47,46 @@ def test_to_numpy_masks_shapes():
 
 
 def test_sam3_engine_unloaded_raises():
-    """Calling segment() when Sam3Engine is not loaded raises RuntimeError."""
+    """Calling segment() or segment_multi() when Sam3Engine is not loaded raises RuntimeError."""
     engine = Sam3Engine(device="cpu", confidence_threshold=0.35)
     assert engine.loaded is False
 
     img = Image.new("RGB", (50, 50), color=(100, 100, 100))
     with pytest.raises(RuntimeError, match="Sam3Engine is not loaded"):
         engine.segment(img, mode=Mode.TEXT, prompt="patch")
+
+    with pytest.raises(RuntimeError, match="Sam3Engine is not loaded"):
+        engine.segment_multi(img, prompts=["patch", "badge"])
+
+
+def test_fake_sam3_engine_segment_multi():
+    """FakeSam3Engine.segment_multi records one image encoding and returns prompts + [box] sources."""
+    from server_reference.fake_engines import FakeSam3Engine
+
+    fake = FakeSam3Engine(device="cpu", confidence_threshold=0.35)
+    img = Image.new("RGB", (100, 80), color=(150, 150, 150))
+    prompts = ["patch", "flower"]
+    box = [0.5, 0.5, 0.6, 0.6]
+
+    res = fake.segment_multi(img, prompts=prompts, box_cxcywh_norm=box, threshold=0.4)
+
+    # 1. Assert exactly one image encoding call
+    assert fake.set_image_call_count == 1
+    assert len(fake.multi_calls) == 1
+    assert fake.multi_calls[0]["prompts"] == prompts
+    assert fake.multi_calls[0]["box_cxcywh_norm"] == box
+    assert fake.multi_calls[0]["threshold"] == 0.4
+    assert fake.multi_calls[0]["image_size"] == (100, 80)
+
+    # 2. Assert sources: prompts + "[box]"
+    sources = [r[0] for r in res]
+    assert sources == ["patch", "flower", "[box]"]
+
+    # 3. Assert SegResults returned
+    for tag, seg_res in res:
+        assert isinstance(seg_res, SegResult)
+        assert seg_res.masks.shape[1:] == (80, 100)
+        assert len(seg_res.scores) > 0
 
 
 def test_seg_result_dataclass():

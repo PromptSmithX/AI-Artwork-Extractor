@@ -6,19 +6,104 @@ import { create } from 'zustand'
 import { createApiClient, type ApiClient } from '../core/api/client'
 import { ApiError } from '../core/api/errors'
 import { loadConnectionConfig, saveConnectionConfig } from '../core/config/storage'
-import { composeFullCutout } from '../core/export/fullCutout'
+import {
+  composeFullAlphaMask,
+  composeFullCutout,
+} from '../core/export/fullCutout'
 import { boxToNormCxCyWh, isUsableBox } from '../core/geometry/box'
 import type {
+  AutoDetection,
   BoxXYXY,
   ConnectionConfig,
+  DewarpResult,
+  ExportVersion,
+  FlattenMode,
   HealthResponse,
+  MatteResult,
   Mode,
   PromptSuggestion,
+  RefineParams,
   ScopePreference,
+  SegmentAutoRequest,
   SegmentResult,
 } from '../core/types'
+import { isConvexQuad, orderQuadClockwise, rotateQuadStart } from '../features/postprocess/quadOrder'
 
 export type RequestStatus = 'idle' | 'loading' | 'success' | 'error'
+
+export interface PostprocessState {
+  candidateId: number | null
+  refineEnabled: boolean
+  flattenEnabled: boolean
+  refineParams: RefineParams
+  refinePreview: MatteResult | null
+  refined: MatteResult | null
+  refineStatus: RequestStatus
+  refineError: ApiError | null
+  refineStartedAt: number | null
+
+  flattenMode: FlattenMode
+  points: {
+    source: [number, number][]
+    target: [number, number][]
+  }
+  pointsEdited?: boolean
+  autoDetection?: AutoDetection | null
+  outputSize: [number, number] | null
+  flattenPreview: DewarpResult | null
+  flattened: DewarpResult | null
+  flattenStatus: RequestStatus
+  flattenError: ApiError | null
+  flattenStartedAt: number | null
+
+  exportVersion: ExportVersion
+}
+
+export const defaultRefineParams: RefineParams = {
+  erodeKernelPx: 3,
+  dilateKernelPx: 5,
+  erodeIterations: 1,
+  dilateIterations: 1,
+  cropPaddingPx: 32,
+}
+
+export function createDefaultPostprocess(
+  candidateId: number | null = null,
+  preserved?: {
+    refineEnabled?: boolean
+    flattenEnabled?: boolean
+    flattenMode?: FlattenMode
+    refineParams?: RefineParams
+  },
+): PostprocessState {
+  return {
+    candidateId,
+    refineEnabled: preserved?.refineEnabled ?? false,
+    flattenEnabled: preserved?.flattenEnabled ?? false,
+    refineParams: preserved?.refineParams ? { ...preserved.refineParams } : { ...defaultRefineParams },
+    refinePreview: null,
+    refined: null,
+    refineStatus: 'idle',
+    refineError: null,
+    refineStartedAt: null,
+
+    flattenMode: preserved?.flattenMode ?? 'auto',
+    points: {
+      source: [],
+      target: [],
+    },
+    pointsEdited: false,
+    autoDetection: null,
+    outputSize: null,
+    flattenPreview: null,
+    flattened: null,
+    flattenStatus: 'idle',
+    flattenError: null,
+    flattenStartedAt: null,
+
+    exportVersion: 'original',
+  }
+}
 
 export interface LoadedImage {
   file: File
@@ -48,6 +133,7 @@ export interface AppState {
 
   // assistant
   suggestion: PromptSuggestion | null
+  assistantBox: [number, number, number, number] | number[] | null
   suggestStatus: RequestStatus
   suggestError: ApiError | null
 
@@ -58,6 +144,9 @@ export interface AppState {
   /** Request start time (ms epoch) to show elapsed time while loading. */
   segmentStartedAt: number | null
   selectedCandidateId: number | null
+
+  // postprocess
+  postprocess: PostprocessState
 
   // actions
   setConnection: (patch: Partial<ConnectionConfig>) => void
@@ -71,12 +160,41 @@ export interface AppState {
   setScopePreference: (scope: ScopePreference) => void
   setConfidenceThreshold: (value: number) => void
   askAssistant: () => Promise<void>
+  autoExtract: () => Promise<void>
   /** Puts an alternative/suggested prompt into the prompt field. Never runs SAM. */
   usePrompt: (prompt: string) => void
   runSegmentation: () => Promise<void>
   cancelSegmentation: () => void
   selectCandidate: (id: number | null) => void
   getFullCutoutBlob: (candidateId: number) => Promise<Blob | null>
+
+  // postprocess actions
+  setRefineEnabled: (enabled: boolean) => void
+  setFlattenEnabled: (enabled: boolean) => void
+  setRefineParams: (params: Partial<RefineParams>) => void
+  resetRefineParams: () => void
+  previewRefine: () => Promise<void>
+  applyRefine: () => Promise<void>
+  discardRefine: () => void
+
+  setFlattenMode: (mode: FlattenMode) => void
+  setFlattenPoints: (
+    points: { source?: [number, number][]; target?: [number, number][] },
+    options?: { orderClockwise?: boolean },
+  ) => void
+  addFlattenPoint: (point: [number, number], targetPoint?: [number, number]) => void
+  undoFlattenPoint: () => void
+  resetFlattenPoints: () => void
+  seedTpsGrid: (rows?: number, cols?: number) => void
+  setFlattenOutputSize: (size: [number, number] | null) => void
+  previewFlatten: () => Promise<void>
+  applyFlatten: () => void
+  discardFlatten: () => void
+  rotateFlattenPoints: () => Promise<void>
+  redetectAutoQuad: () => Promise<void>
+
+  setExportVersion: (version: ExportVersion) => void
+  resetPostprocess: () => void
 }
 
 type ApiClientFactory = (config: ConnectionConfig) => ApiClient
@@ -145,6 +263,94 @@ export function setImageDimensionReader(reader: ImageDimensionReader | null): vo
 }
 
 let activeAbortController: AbortController | null = null
+let flattenAbortController: AbortController | null = null
+let flattenRequestId = 0
+
+async function executeSegmentation(
+  set: (partial: Partial<AppState> | ((state: AppState) => Partial<AppState>)) => void,
+  get: () => AppState,
+  runFn: (signal: AbortSignal) => Promise<SegmentResult>,
+): Promise<SegmentResult | null> {
+  const prevResult = get().result
+  if (prevResult) {
+    prevResult.dispose()
+  }
+  const prevPostprocess = get().postprocess
+  prevPostprocess?.refinePreview?.dispose()
+  prevPostprocess?.refined?.dispose()
+  prevPostprocess?.flattenPreview?.dispose()
+  prevPostprocess?.flattened?.dispose()
+
+  if (flattenAbortController) {
+    flattenAbortController.abort()
+    flattenAbortController = null
+  }
+
+  const preserved = {
+    refineEnabled: prevPostprocess.refineEnabled,
+    flattenEnabled: prevPostprocess.flattenEnabled,
+    flattenMode: prevPostprocess.flattenMode,
+    refineParams: { ...prevPostprocess.refineParams },
+  }
+
+  if (activeAbortController) {
+    activeAbortController.abort()
+  }
+  const controller = new AbortController()
+  activeAbortController = controller
+
+  set({
+    result: null,
+    segmentStatus: 'loading',
+    segmentError: null,
+    segmentStartedAt: Date.now(),
+    selectedCandidateId: null,
+    postprocess: createDefaultPostprocess(null, preserved),
+  })
+
+  try {
+    const res = await runFn(controller.signal)
+
+    if (activeAbortController === controller) {
+      activeAbortController = null
+      set({
+        result: res,
+        segmentStatus: 'success',
+        segmentError: null,
+        segmentStartedAt: null,
+        selectedCandidateId: null,
+      })
+      return res
+    } else {
+      res.dispose()
+      return null
+    }
+  } catch (err: unknown) {
+    const wasAborted =
+      controller.signal.aborted || (err as Error)?.name === 'AbortError'
+
+    if (activeAbortController === controller) {
+      activeAbortController = null
+    }
+
+    if (wasAborted) {
+      // User cancel: return to idle without error
+      set({
+        segmentStatus: 'idle',
+        segmentError: null,
+        segmentStartedAt: null,
+      })
+      return null
+    }
+
+    set({
+      segmentStatus: 'error',
+      segmentError: err instanceof ApiError ? err : new ApiError('server', null, String(err)),
+      segmentStartedAt: null,
+    })
+    return null
+  }
+}
 
 export const useAppStore = create<AppState>()((set, get) => ({
   connection: loadConnectionConfig(),
@@ -163,6 +369,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
   confidenceThreshold: 0.35,
 
   suggestion: null,
+  assistantBox: null,
   suggestStatus: 'idle',
   suggestError: null,
 
@@ -171,6 +378,8 @@ export const useAppStore = create<AppState>()((set, get) => ({
   segmentError: null,
   segmentStartedAt: null,
   selectedCandidateId: null,
+
+  postprocess: createDefaultPostprocess(null),
 
   setConnection: (patch: Partial<ConnectionConfig>) => {
     set((state) => {
@@ -212,6 +421,12 @@ export const useAppStore = create<AppState>()((set, get) => ({
 
     const prevImage = get().image
     const prevResult = get().result
+    const prevPostprocess = get().postprocess
+
+    if (flattenAbortController) {
+      flattenAbortController.abort()
+      flattenAbortController = null
+    }
 
     if (prevImage?.url) {
       URL.revokeObjectURL(prevImage.url)
@@ -219,6 +434,10 @@ export const useAppStore = create<AppState>()((set, get) => ({
     if (prevResult) {
       prevResult.dispose()
     }
+    prevPostprocess?.refinePreview?.dispose()
+    prevPostprocess?.refined?.dispose()
+    prevPostprocess?.flattenPreview?.dispose()
+    prevPostprocess?.flattened?.dispose()
 
     const url = URL.createObjectURL(file)
     let dimensions: { naturalWidth: number; naturalHeight: number }
@@ -242,6 +461,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       imageError: null,
       box: null,
       suggestion: null,
+      assistantBox: null,
       suggestStatus: 'idle',
       suggestError: null,
       result: null,
@@ -249,12 +469,19 @@ export const useAppStore = create<AppState>()((set, get) => ({
       segmentError: null,
       segmentStartedAt: null,
       selectedCandidateId: null,
+      postprocess: createDefaultPostprocess(null),
     })
   },
 
   clearImage: () => {
     const prevImage = get().image
     const prevResult = get().result
+    const prevPostprocess = get().postprocess
+
+    if (flattenAbortController) {
+      flattenAbortController.abort()
+      flattenAbortController = null
+    }
 
     if (prevImage?.url) {
       URL.revokeObjectURL(prevImage.url)
@@ -262,6 +489,10 @@ export const useAppStore = create<AppState>()((set, get) => ({
     if (prevResult) {
       prevResult.dispose()
     }
+    prevPostprocess?.refinePreview?.dispose()
+    prevPostprocess?.refined?.dispose()
+    prevPostprocess?.flattenPreview?.dispose()
+    prevPostprocess?.flattened?.dispose()
 
     set({
       image: null,
@@ -269,6 +500,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       imageError: null,
       box: null,
       suggestion: null,
+      assistantBox: null,
       suggestStatus: 'idle',
       suggestError: null,
       result: null,
@@ -276,6 +508,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       segmentError: null,
       segmentStartedAt: null,
       selectedCandidateId: null,
+      postprocess: createDefaultPostprocess(null),
     })
   },
 
@@ -313,11 +546,6 @@ export const useAppStore = create<AppState>()((set, get) => ({
     }
 
     const trimmedReq = (userRequest || '').trim()
-    if (!trimmedReq) {
-      const err = new ApiError('validation', 422, 'User request cannot be empty.')
-      set({ suggestStatus: 'error', suggestError: err })
-      return
-    }
 
     set({ suggestStatus: 'loading', suggestError: null })
 
@@ -335,6 +563,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
 
       set({
         suggestion: res,
+        assistantBox: res.artwork_box ?? null,
         suggestStatus: 'success',
         suggestError: null,
         prompt: shouldUpdatePrompt ? res.sam_prompt : prompt,
@@ -347,12 +576,74 @@ export const useAppStore = create<AppState>()((set, get) => ({
     }
   },
 
+  autoExtract: async () => {
+    const { image, suggestStatus, segmentStatus } = get()
+
+    if (suggestStatus === 'loading' || segmentStatus === 'loading') {
+      return
+    }
+
+    if (!image) {
+      const err = new ApiError('validation', 422, 'Cannot request prompt suggestion without an image.')
+      set({ suggestStatus: 'error', suggestError: err })
+      return
+    }
+
+    await get().askAssistant()
+
+    const { suggestStatus: newStatus, suggestion, image: currentImage, connection, confidenceThreshold } = get()
+    if (newStatus !== 'success' || !suggestion || !currentImage) {
+      return
+    }
+
+    const trimmedSamPrompt = (suggestion.sam_prompt || '').trim()
+    if (!trimmedSamPrompt || suggestion.needs_clarification) {
+      return
+    }
+
+    set({ mode: 'text', prompt: suggestion.sam_prompt })
+
+    const rawPrompts = [suggestion.sam_prompt, ...(suggestion.alternative_prompts || [])]
+    const dedupedPrompts: string[] = []
+    for (const p of rawPrompts) {
+      const t = (p || '').trim()
+      if (t && !dedupedPrompts.includes(t)) {
+        dedupedPrompts.push(t)
+      }
+    }
+    const finalPrompts = dedupedPrompts.slice(0, 4)
+
+    const box = suggestion.artwork_box && suggestion.artwork_box.length === 4 ? suggestion.artwork_box : null
+
+    const autoReq: SegmentAutoRequest = {
+      image: currentImage.file,
+      filename: currentImage.file.name,
+      prompts: finalPrompts,
+      confidenceThreshold,
+    }
+    if (box) {
+      autoReq.artworkBox = box
+    }
+    if (suggestion.scope) {
+      autoReq.scope = suggestion.scope
+    }
+
+    const res = await executeSegmentation(set, get, async (signal) => {
+      const client = getApiClient(connection)
+      return client.segmentAuto(autoReq, signal)
+    })
+
+    if (res && res.candidates.length > 0) {
+      get().selectCandidate(res.candidates[0].meta.id)
+    }
+  },
+
   usePrompt: (prompt: string) => {
     set({ prompt })
   },
 
   runSegmentation: async () => {
-    const { image, mode, prompt, box, confidenceThreshold, connection, result: prevResult } = get()
+    const { image, mode, prompt, box, confidenceThreshold, connection } = get()
 
     if (!image) {
       const err = new ApiError('validation', 422, 'Cannot run segmentation without an image.')
@@ -388,27 +679,9 @@ export const useAppStore = create<AppState>()((set, get) => ({
       }
     }
 
-    if (prevResult) {
-      prevResult.dispose()
-    }
-
-    if (activeAbortController) {
-      activeAbortController.abort()
-    }
-    const controller = new AbortController()
-    activeAbortController = controller
-
-    set({
-      result: null,
-      segmentStatus: 'loading',
-      segmentError: null,
-      segmentStartedAt: Date.now(),
-      selectedCandidateId: null,
-    })
-
-    try {
+    await executeSegmentation(set, get, async (signal) => {
       const client = getApiClient(connection)
-      const res = await client.segment(
+      return client.segment(
         {
           image: image.file,
           filename: image.file.name,
@@ -417,45 +690,9 @@ export const useAppStore = create<AppState>()((set, get) => ({
           bbox: normBbox,
           confidenceThreshold,
         },
-        controller.signal,
+        signal,
       )
-
-      if (activeAbortController === controller) {
-        activeAbortController = null
-        set({
-          result: res,
-          segmentStatus: 'success',
-          segmentError: null,
-          segmentStartedAt: null,
-          selectedCandidateId: null,
-        })
-      } else {
-        res.dispose()
-      }
-    } catch (err: unknown) {
-      const wasAborted =
-        controller.signal.aborted || (err as Error)?.name === 'AbortError'
-
-      if (activeAbortController === controller) {
-        activeAbortController = null
-      }
-
-      if (wasAborted) {
-        // User cancel: return to idle without error
-        set({
-          segmentStatus: 'idle',
-          segmentError: null,
-          segmentStartedAt: null,
-        })
-        return
-      }
-
-      set({
-        segmentStatus: 'error',
-        segmentError: err instanceof ApiError ? err : new ApiError('server', null, String(err)),
-        segmentStartedAt: null,
-      })
-    }
+    })
   },
 
   cancelSegmentation: () => {
@@ -470,7 +707,700 @@ export const useAppStore = create<AppState>()((set, get) => ({
   },
 
   selectCandidate: (id: number | null) => {
-    set({ selectedCandidateId: id })
+    const current = get().postprocess
+    if (current.candidateId !== id) {
+      if (flattenAbortController) {
+        flattenAbortController.abort()
+        flattenAbortController = null
+      }
+      current.refinePreview?.dispose()
+      current.refined?.dispose()
+      current.flattenPreview?.dispose()
+      current.flattened?.dispose()
+
+      const preserved = {
+        refineEnabled: current.refineEnabled,
+        flattenEnabled: current.flattenEnabled,
+        flattenMode: current.flattenMode,
+        refineParams: { ...current.refineParams },
+      }
+
+      set({
+        selectedCandidateId: id,
+        postprocess: createDefaultPostprocess(id, preserved),
+      })
+
+      if (id !== null && preserved.flattenEnabled && preserved.flattenMode === 'auto') {
+        get().previewFlatten()
+      }
+    } else {
+      set({ selectedCandidateId: id })
+    }
+  },
+
+  setRefineEnabled: (enabled: boolean) => {
+    set((s) => ({ postprocess: { ...s.postprocess, refineEnabled: enabled } }))
+  },
+
+  setFlattenEnabled: (enabled: boolean) => {
+    if (!enabled && flattenAbortController) {
+      flattenAbortController.abort()
+      flattenAbortController = null
+    }
+    set((s) => ({ postprocess: { ...s.postprocess, flattenEnabled: enabled } }))
+    if (enabled && get().postprocess.flattenMode === 'auto' && get().selectedCandidateId !== null) {
+      get().previewFlatten()
+    }
+  },
+
+  setRefineParams: (params: Partial<RefineParams>) => {
+    set((s) => ({
+      postprocess: {
+        ...s.postprocess,
+        refineParams: { ...s.postprocess.refineParams, ...params },
+      },
+    }))
+  },
+
+  resetRefineParams: () => {
+    set((s) => ({
+      postprocess: {
+        ...s.postprocess,
+        refineParams: { ...defaultRefineParams },
+      },
+    }))
+  },
+
+  previewRefine: async () => {
+    const { image, result, selectedCandidateId, connection, postprocess } = get()
+    if (!image) {
+      const err = new ApiError('validation', 422, 'Cannot refine without an image.')
+      set((s) => ({ postprocess: { ...s.postprocess, refineStatus: 'error', refineError: err } }))
+      return
+    }
+
+    const candidate = result?.candidates.find((c) => c.meta.id === selectedCandidateId)
+    if (!candidate) {
+      const err = new ApiError('validation', 422, 'Cannot refine without a selected candidate.')
+      set((s) => ({ postprocess: { ...s.postprocess, refineStatus: 'error', refineError: err } }))
+      return
+    }
+
+    set((s) => ({
+      postprocess: {
+        ...s.postprocess,
+        refineStatus: 'loading',
+        refineError: null,
+        refineStartedAt: Date.now(),
+      },
+    }))
+
+    try {
+      const client = getApiClient(connection)
+      let imgBlob: Blob
+      let maskBlob: Blob
+
+      if (postprocess.flattened) {
+        imgBlob = postprocess.flattened.blobs.warped_rgb
+        maskBlob = postprocess.flattened.blobs.warped_alpha
+      } else {
+        imgBlob = image.file
+        if (candidate.blobs.mask) {
+          maskBlob = candidate.blobs.mask
+        } else if (candidate.blobs.cutout_crop && candidate.meta.crop_box_xyxy_px && result) {
+          maskBlob = await composeFullAlphaMask(
+            candidate.blobs.cutout_crop,
+            candidate.meta.crop_box_xyxy_px,
+            result.metadata.image_size,
+          )
+        } else {
+          throw new ApiError('validation', 422, 'Candidate mask is missing.')
+        }
+      }
+
+      const res = await client.postprocessMatte({
+        image: imgBlob,
+        mask: maskBlob,
+        erodeKernelPx: postprocess.refineParams.erodeKernelPx,
+        dilateKernelPx: postprocess.refineParams.dilateKernelPx,
+        erodeIterations: postprocess.refineParams.erodeIterations,
+        dilateIterations: postprocess.refineParams.dilateIterations,
+        cropPaddingPx: postprocess.refineParams.cropPaddingPx,
+        returnDebug: true,
+      })
+
+      const prevPreview = get().postprocess.refinePreview
+      if (prevPreview) {
+        prevPreview.dispose()
+      }
+
+      set((s) => ({
+        postprocess: {
+          ...s.postprocess,
+          refinePreview: res,
+          refineStatus: 'success',
+          refineError: null,
+          refineStartedAt: null,
+        },
+      }))
+    } catch (err: unknown) {
+      set((s) => ({
+        postprocess: {
+          ...s.postprocess,
+          refineStatus: 'error',
+          refineError: err instanceof ApiError ? err : new ApiError('server', null, String(err)),
+          refineStartedAt: null,
+        },
+      }))
+    }
+  },
+
+  applyRefine: async () => {
+    const { postprocess } = get()
+    const preview = postprocess.refinePreview
+    if (!preview) return
+
+    try {
+      if (postprocess.flattened) {
+        const flattened = postprocess.flattened
+        const cropBox = preview.metadata.crop_box_xyxy_px
+        const outSize: [number, number] = [
+          flattened.metadata.output_size[0],
+          flattened.metadata.output_size[1],
+        ]
+
+        const newCutoutBlob = await composeFullCutout(
+          preview.blobs.refined_cutout,
+          cropBox,
+          outSize,
+        )
+        const newAlphaBlob = await composeFullAlphaMask(
+          preview.blobs.refined_alpha,
+          cropBox,
+          outSize,
+        )
+
+        const newCutoutUrl = URL.createObjectURL(newCutoutBlob)
+        const newAlphaUrl = URL.createObjectURL(newAlphaBlob)
+        const oldDispose = flattened.dispose
+
+        const newFlattened: DewarpResult = {
+          ...flattened,
+          blobs: {
+            ...flattened.blobs,
+            warped_cutout: newCutoutBlob,
+            warped_alpha: newAlphaBlob,
+          },
+          urls: {
+            ...flattened.urls,
+            warped_cutout: newCutoutUrl,
+            warped_alpha: newAlphaUrl,
+          },
+          dispose: () => {
+            URL.revokeObjectURL(newCutoutUrl)
+            URL.revokeObjectURL(newAlphaUrl)
+            oldDispose()
+          },
+        }
+
+        preview.dispose()
+
+        set((s) => ({
+          postprocess: {
+            ...s.postprocess,
+            flattened: newFlattened,
+            refinePreview: null,
+            refineStatus: 'idle',
+            refineError: null,
+            exportVersion: 'flattened',
+          },
+        }))
+      } else {
+        const prevRefined = postprocess.refined
+        if (prevRefined) {
+          prevRefined.dispose()
+        }
+
+        set((s) => ({
+          postprocess: {
+            ...s.postprocess,
+            refined: preview,
+            refinePreview: null,
+            refineStatus: 'idle',
+            refineError: null,
+            exportVersion: 'refined',
+          },
+        }))
+      }
+    } catch (err: unknown) {
+      set((s) => ({
+        postprocess: {
+          ...s.postprocess,
+          refineStatus: 'error',
+          refineError: err instanceof ApiError ? err : new ApiError('server', null, String(err)),
+        },
+      }))
+    }
+  },
+
+  discardRefine: () => {
+    const preview = get().postprocess.refinePreview
+    if (preview) {
+      preview.dispose()
+    }
+    set((s) => {
+      let exportVer = s.postprocess.exportVersion
+      if (exportVer === 'refined' && !s.postprocess.refined) {
+        exportVer = 'original'
+      }
+      return {
+        postprocess: {
+          ...s.postprocess,
+          refinePreview: null,
+          refineStatus: 'idle',
+          refineError: null,
+          refineStartedAt: null,
+          exportVersion: exportVer,
+        },
+      }
+    })
+  },
+
+  setFlattenMode: (mode: FlattenMode) => {
+    if (mode !== 'auto' && flattenAbortController) {
+      flattenAbortController.abort()
+      flattenAbortController = null
+    }
+    set((s) => ({ postprocess: { ...s.postprocess, flattenMode: mode } }))
+    if (mode === 'auto' && get().postprocess.flattenEnabled && get().selectedCandidateId !== null) {
+      get().previewFlatten()
+    }
+  },
+
+  setFlattenPoints: (
+    points: { source?: [number, number][]; target?: [number, number][] },
+    options?: { orderClockwise?: boolean },
+  ) => {
+    set((s) => {
+      let newSource = points.source ?? s.postprocess.points.source
+      if (
+        options?.orderClockwise &&
+        newSource.length === 4 &&
+        (s.postprocess.flattenMode === 'perspective' || s.postprocess.flattenMode === 'auto')
+      ) {
+        try {
+          newSource = orderQuadClockwise(newSource)
+        } catch {
+          // ignore
+        }
+      }
+      const isAuto = s.postprocess.flattenMode === 'auto'
+      const isEditingSource = points.source !== undefined
+      return {
+        postprocess: {
+          ...s.postprocess,
+          points: {
+            source: newSource,
+            target: points.target ?? s.postprocess.points.target,
+          },
+          pointsEdited: isAuto && isEditingSource ? true : s.postprocess.pointsEdited,
+        },
+      }
+    })
+  },
+
+  addFlattenPoint: (point: [number, number], targetPoint?: [number, number]) => {
+    set((s) => {
+      const mode = s.postprocess.flattenMode
+      if (mode === 'perspective' || mode === 'auto') {
+        if (s.postprocess.points.source.length >= 4) {
+          return s
+        }
+        let nextSource = [...s.postprocess.points.source, point]
+        if (nextSource.length === 4) {
+          try {
+            nextSource = orderQuadClockwise(nextSource)
+          } catch {
+            // ignore
+          }
+        }
+        return {
+          postprocess: {
+            ...s.postprocess,
+            points: {
+              ...s.postprocess.points,
+              source: nextSource,
+            },
+            pointsEdited: mode === 'auto' ? true : s.postprocess.pointsEdited,
+          },
+        }
+      } else {
+        const dst = targetPoint ?? point
+        return {
+          postprocess: {
+            ...s.postprocess,
+            points: {
+              source: [...s.postprocess.points.source, point],
+              target: [...s.postprocess.points.target, dst],
+            },
+          },
+        }
+      }
+    })
+  },
+
+  undoFlattenPoint: () => {
+    set((s) => ({
+      postprocess: {
+        ...s.postprocess,
+        points: {
+          source: s.postprocess.points.source.slice(0, -1),
+          target: s.postprocess.points.target.slice(0, -1),
+        },
+      },
+    }))
+  },
+
+  resetFlattenPoints: () => {
+    set((s) => ({
+      postprocess: {
+        ...s.postprocess,
+        points: {
+          source: [],
+          target: [],
+        },
+      },
+    }))
+  },
+
+  seedTpsGrid: (rows = 3, cols = 3) => {
+    const { result, selectedCandidateId } = get()
+    const candidate = result?.candidates.find((c) => c.meta.id === selectedCandidateId)
+    if (!candidate) return
+
+    const [x1, y1, x2, y2] = candidate.meta.bbox_xyxy_px
+    const w = Math.max(1, x2 - x1)
+    const h = Math.max(1, y2 - y1)
+
+    const pts: [number, number][] = []
+    for (let r = 0; r < rows; r++) {
+      const y = Math.round(y1 + (r / (rows - 1)) * h)
+      for (let c = 0; c < cols; c++) {
+        const x = Math.round(x1 + (c / (cols - 1)) * w)
+        pts.push([x, y])
+      }
+    }
+
+    set((s) => ({
+      postprocess: {
+        ...s.postprocess,
+        points: {
+          source: [...pts],
+          target: [...pts],
+        },
+        outputSize: [Math.round(w), Math.round(h)],
+      },
+    }))
+  },
+
+  setFlattenOutputSize: (size: [number, number] | null) => {
+    set((s) => ({ postprocess: { ...s.postprocess, outputSize: size } }))
+  },
+
+  previewFlatten: async () => {
+    if (flattenAbortController) {
+      flattenAbortController.abort()
+      flattenAbortController = null
+    }
+    flattenRequestId++
+    const currentRequestId = flattenRequestId
+
+    const { image, result, selectedCandidateId, connection, postprocess } = get()
+    if (!image) {
+      const err = new ApiError('validation', 422, 'Cannot flatten without an image.')
+      set((s) => ({ postprocess: { ...s.postprocess, flattenStatus: 'error', flattenError: err } }))
+      return
+    }
+
+    const candidate = result?.candidates.find((c) => c.meta.id === selectedCandidateId)
+    if (!candidate) {
+      const err = new ApiError('validation', 422, 'Cannot flatten without a selected candidate.')
+      set((s) => ({ postprocess: { ...s.postprocess, flattenStatus: 'error', flattenError: err } }))
+      return
+    }
+
+    let apiMode: 'perspective' | 'tps' | 'auto_perspective'
+    if (postprocess.flattenMode === 'auto') {
+      apiMode = postprocess.pointsEdited ? 'perspective' : 'auto_perspective'
+    } else if (postprocess.flattenMode === 'perspective') {
+      apiMode = 'perspective'
+    } else {
+      apiMode = 'tps'
+    }
+
+    if (apiMode === 'perspective') {
+      if (postprocess.points.source.length !== 4) {
+        const err = new ApiError('validation', 422, 'Perspective mode requires exactly 4 corner points (TL, TR, BR, BL).')
+        set((s) => ({ postprocess: { ...s.postprocess, flattenStatus: 'error', flattenError: err } }))
+        return
+      }
+      for (const [x, y] of postprocess.points.source) {
+        if (x < 0 || x > image.naturalWidth || y < 0 || y > image.naturalHeight) {
+          const err = new ApiError('validation', 422, 'Source points must be inside image bounds.')
+          set((s) => ({ postprocess: { ...s.postprocess, flattenStatus: 'error', flattenError: err } }))
+          return
+        }
+      }
+      if (!isConvexQuad(postprocess.points.source)) {
+        const err = new ApiError('validation', 422, '4 góc tạo thành hình lõm/suy biến — hãy kéo lại góc.')
+        set((s) => ({ postprocess: { ...s.postprocess, flattenStatus: 'error', flattenError: err } }))
+        return
+      }
+    } else if (apiMode === 'tps') {
+      if (postprocess.points.source.length < 4) {
+        const err = new ApiError('validation', 422, 'TPS mode requires at least 4 control points.')
+        set((s) => ({ postprocess: { ...s.postprocess, flattenStatus: 'error', flattenError: err } }))
+        return
+      }
+      if (postprocess.points.source.length !== postprocess.points.target.length) {
+        const err = new ApiError('validation', 422, 'Source and target point counts must match in TPS mode.')
+        set((s) => ({ postprocess: { ...s.postprocess, flattenStatus: 'error', flattenError: err } }))
+        return
+      }
+      if (!postprocess.outputSize || postprocess.outputSize[0] <= 0 || postprocess.outputSize[1] <= 0) {
+        const err = new ApiError('validation', 422, 'Output size [width, height] is required for TPS mode.')
+        set((s) => ({ postprocess: { ...s.postprocess, flattenStatus: 'error', flattenError: err } }))
+        return
+      }
+      for (const [x, y] of postprocess.points.source) {
+        if (x < 0 || x > image.naturalWidth || y < 0 || y > image.naturalHeight) {
+          const err = new ApiError('validation', 422, 'Source points must be inside image bounds.')
+          set((s) => ({ postprocess: { ...s.postprocess, flattenStatus: 'error', flattenError: err } }))
+          return
+        }
+      }
+    }
+
+    const controller = new AbortController()
+    flattenAbortController = controller
+    const currentCandidateId = selectedCandidateId
+
+    set((s) => ({
+      postprocess: {
+        ...s.postprocess,
+        flattenStatus: 'loading',
+        flattenError: null,
+        flattenStartedAt: Date.now(),
+      },
+    }))
+
+    try {
+      const client = getApiClient(connection)
+      let alphaBlob: Blob
+
+      if (postprocess.refined) {
+        alphaBlob = await composeFullAlphaMask(
+          postprocess.refined.blobs.refined_alpha,
+          postprocess.refined.metadata.crop_box_xyxy_px,
+          [image.naturalWidth, image.naturalHeight],
+        )
+      } else if (candidate.blobs.mask) {
+        alphaBlob = candidate.blobs.mask
+      } else if (candidate.blobs.cutout_crop && candidate.meta.crop_box_xyxy_px) {
+        alphaBlob = await composeFullAlphaMask(
+          candidate.blobs.cutout_crop,
+          candidate.meta.crop_box_xyxy_px,
+          [image.naturalWidth, image.naturalHeight],
+        )
+      } else {
+        throw new ApiError('validation', 422, 'Candidate mask is missing.')
+      }
+
+      const res = await client.postprocessDewarp(
+        {
+          image: image.file,
+          alpha: alphaBlob,
+          mode: apiMode,
+          sourcePoints: apiMode === 'auto_perspective' ? undefined : postprocess.points.source,
+          targetPoints: apiMode === 'tps' ? postprocess.points.target : undefined,
+          outputSize: postprocess.outputSize ?? undefined,
+        },
+        controller.signal,
+      )
+
+      const isStale =
+        flattenRequestId !== currentRequestId ||
+        get().selectedCandidateId !== currentCandidateId ||
+        controller.signal.aborted
+
+      if (isStale) {
+        res.dispose()
+        return
+      }
+
+      if (flattenAbortController === controller) {
+        flattenAbortController = null
+      }
+
+      const prevPreview = get().postprocess.flattenPreview
+      if (prevPreview) {
+        prevPreview.dispose()
+      }
+
+      const autoDet =
+        res.auto_detection ||
+        (res.geometry?.auto_detection as AutoDetection) ||
+        res.metadata?.auto_detection ||
+        null
+
+      set((s) => {
+        let newSourcePoints = s.postprocess.points.source
+        if (apiMode === 'auto_perspective' && autoDet?.source_points) {
+          newSourcePoints = autoDet.source_points
+        }
+        return {
+          postprocess: {
+            ...s.postprocess,
+            points: {
+              ...s.postprocess.points,
+              source: newSourcePoints,
+            },
+            pointsEdited: apiMode === 'auto_perspective' ? false : s.postprocess.pointsEdited,
+            autoDetection: autoDet ?? s.postprocess.autoDetection,
+            flattenPreview: res,
+            flattenStatus: 'success',
+            flattenError: null,
+            flattenStartedAt: null,
+          },
+        }
+      })
+    } catch (err: unknown) {
+      const wasAborted =
+        controller.signal.aborted ||
+        (err as Error)?.name === 'AbortError' ||
+        (err instanceof DOMException && err.name === 'AbortError')
+
+      if (flattenAbortController === controller) {
+        flattenAbortController = null
+      }
+
+      if (wasAborted) {
+        // Aborted requests must not set an error status or show a toast
+        return
+      }
+
+      if (
+        flattenRequestId !== currentRequestId ||
+        get().selectedCandidateId !== currentCandidateId
+      ) {
+        return
+      }
+
+      set((s) => ({
+        postprocess: {
+          ...s.postprocess,
+          flattenStatus: 'error',
+          flattenError: err instanceof ApiError ? err : new ApiError('server', null, String(err)),
+          flattenStartedAt: null,
+        },
+      }))
+    }
+  },
+
+  applyFlatten: () => {
+    const { postprocess } = get()
+    const preview = postprocess.flattenPreview
+    if (!preview) return
+
+    const prevFlattened = postprocess.flattened
+    if (prevFlattened) {
+      prevFlattened.dispose()
+    }
+
+    set((s) => ({
+      postprocess: {
+        ...s.postprocess,
+        flattened: preview,
+        flattenPreview: null,
+        exportVersion: 'flattened',
+      },
+    }))
+  },
+
+  discardFlatten: () => {
+    const preview = get().postprocess.flattenPreview
+    if (preview) {
+      preview.dispose()
+    }
+    set((s) => {
+      let exportVer = s.postprocess.exportVersion
+      if (exportVer === 'flattened' && !s.postprocess.flattened) {
+        exportVer = 'original'
+      }
+      return {
+        postprocess: {
+          ...s.postprocess,
+          flattenPreview: null,
+          flattenStatus: 'idle',
+          flattenError: null,
+          flattenStartedAt: null,
+          exportVersion: exportVer,
+        },
+      }
+    })
+  },
+
+  rotateFlattenPoints: async () => {
+    const currentPts = get().postprocess.points.source
+    if (currentPts.length !== 4) return
+    const rotated = rotateQuadStart(currentPts, 1)
+
+    set((s) => ({
+      postprocess: {
+        ...s.postprocess,
+        points: {
+          ...s.postprocess.points,
+          source: rotated,
+        },
+        pointsEdited: s.postprocess.flattenMode === 'auto' ? true : s.postprocess.pointsEdited,
+      },
+    }))
+
+    if (get().postprocess.flattenPreview) {
+      await get().previewFlatten()
+    }
+  },
+
+  redetectAutoQuad: async () => {
+    set((s) => ({
+      postprocess: {
+        ...s.postprocess,
+        pointsEdited: false,
+      },
+    }))
+    await get().previewFlatten()
+  },
+
+  setExportVersion: (version: ExportVersion) => {
+    const { postprocess } = get()
+    if (version === 'refined' && !postprocess.refined) {
+      set((s) => ({ postprocess: { ...s.postprocess, exportVersion: 'original' } }))
+      return
+    }
+    if (version === 'flattened' && !postprocess.flattened) {
+      set((s) => ({ postprocess: { ...s.postprocess, exportVersion: 'original' } }))
+      return
+    }
+    set((s) => ({ postprocess: { ...s.postprocess, exportVersion: version } }))
+  },
+
+  resetPostprocess: () => {
+    const { postprocess } = get()
+    postprocess.refinePreview?.dispose()
+    postprocess.refined?.dispose()
+    postprocess.flattenPreview?.dispose()
+    postprocess.flattened?.dispose()
+    set({ postprocess: createDefaultPostprocess(get().selectedCandidateId) })
   },
 
   getFullCutoutBlob: async (candidateId: number): Promise<Blob | null> => {

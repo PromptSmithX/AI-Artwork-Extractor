@@ -9,6 +9,8 @@ export type ImageSizeWH = [number, number]
 
 export interface Canvas2DContextLike {
   drawImage(image: unknown, dx: number, dy: number): void
+  fillRect?(x: number, y: number, w: number, h: number): void
+  fillStyle?: string | CanvasGradient | CanvasPattern
   getImageData?(sx: number, sy: number, sw: number, sh: number): ImageData
 }
 
@@ -145,4 +147,92 @@ export async function composeFullCutout(
   }
 
   throw new Error('Canvas does not support convertToBlob or toBlob')
+}
+
+export async function composeFullAlphaMask(
+  cropBlob: Blob,
+  cropBox: CropBoxXYXY,
+  imageSize: ImageSizeWH,
+): Promise<Blob> {
+  if (!cropBlob) {
+    throw new Error('cropBlob is required')
+  }
+
+  if (!cropBox || cropBox.length !== 4) {
+    throw new Error('cropBox must be a 4-element tuple [x0, y0, x1, y1]')
+  }
+
+  const [x0, y0, x1, y1] = cropBox
+  if (
+    !Number.isFinite(x0) ||
+    !Number.isFinite(y0) ||
+    !Number.isFinite(x1) ||
+    !Number.isFinite(y1)
+  ) {
+    throw new Error('cropBox coordinates must be finite numbers')
+  }
+
+  const cropW = x1 - x0
+  const cropH = y1 - y0
+  if (cropW <= 0 || cropH <= 0) {
+    throw new Error(`Zero or negative crop box dimensions: width=${cropW}, height=${cropH}`)
+  }
+
+  if (!imageSize || imageSize.length !== 2) {
+    throw new Error('imageSize must be a 2-element tuple [width, height]')
+  }
+
+  const [imgW, imgH] = imageSize
+  if (!Number.isFinite(imgW) || !Number.isFinite(imgH) || imgW <= 0 || imgH <= 0) {
+    throw new Error(`Invalid imageSize: width=${imgW}, height=${imgH}`)
+  }
+
+  const canvasFactory = customCanvasFactory ?? defaultCanvasFactory
+  const canvas = canvasFactory(imgW, imgH)
+  const ctx = canvas.getContext('2d')
+  if (!ctx) {
+    throw new Error('Failed to acquire 2D rendering context')
+  }
+
+  if (typeof ctx.fillRect === 'function') {
+    ctx.fillStyle = '#000000'
+    ctx.fillRect(0, 0, imgW, imgH)
+  }
+
+  const bitmapLoader = customBitmapLoader ?? defaultBitmapLoader
+  const bitmap = await bitmapLoader(cropBlob)
+
+  try {
+    ctx.drawImage(bitmap, x0, y0)
+  } finally {
+    if (bitmap && typeof (bitmap as { close?: () => void }).close === 'function') {
+      ;(bitmap as { close: () => void }).close()
+    }
+  }
+
+  if (typeof canvas.convertToBlob === 'function') {
+    return await canvas.convertToBlob({ type: 'image/png' })
+  }
+
+  if (typeof canvas.toBlob === 'function') {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob!((blob) => {
+        if (blob) {
+          resolve(blob)
+        } else {
+          reject(new Error('Canvas toBlob returned null'))
+        }
+      }, 'image/png')
+    })
+  }
+
+  throw new Error('Canvas does not support convertToBlob or toBlob')
+}
+
+export async function composeFullRefinedCutout(
+  cropBlob: Blob,
+  cropBox: CropBoxXYXY,
+  imageSize: ImageSizeWH,
+): Promise<Blob> {
+  return composeFullCutout(cropBlob, cropBox, imageSize)
 }

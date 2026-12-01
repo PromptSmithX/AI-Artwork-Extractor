@@ -15,6 +15,7 @@ export interface SvgBoxOverlayProps {
   mode: Mode
   box: BoxXYXY | null
   onBoxChange: (box: BoxXYXY | null) => void
+  disabled?: boolean
 }
 
 type DragAction =
@@ -31,6 +32,7 @@ export const SvgBoxOverlay: React.FC<SvgBoxOverlayProps> = ({
   mode,
   box,
   onBoxChange,
+  disabled = false,
 }) => {
   const svgRef = useRef<SVGSVGElement>(null)
   const [dragAction, setDragAction] = useState<DragAction | null>(null)
@@ -56,7 +58,7 @@ export const SvgBoxOverlay: React.FC<SvgBoxOverlayProps> = ({
 
   // Start creating a new box
   const handleSvgPointerDown = (e: React.PointerEvent) => {
-    if (!isBoxActive || e.button !== 0) return
+    if (disabled || !isBoxActive || e.button !== 0) return
     const pt = getSvgPoint(e)
     setDragAction({ type: 'create', startX: pt.x, startY: pt.y })
     ;(e.target as Element).setPointerCapture(e.pointerId)
@@ -64,7 +66,7 @@ export const SvgBoxOverlay: React.FC<SvgBoxOverlayProps> = ({
 
   // Start moving the box
   const handleBoxPointerDown = (e: React.PointerEvent) => {
-    if (!isBoxActive || !box || e.button !== 0) return
+    if (disabled || !isBoxActive || !box || e.button !== 0) return
     e.stopPropagation()
     const pt = getSvgPoint(e)
     setDragAction({
@@ -78,7 +80,7 @@ export const SvgBoxOverlay: React.FC<SvgBoxOverlayProps> = ({
 
   // Start resizing
   const handleHandlePointerDown = (e: React.PointerEvent, handle: string) => {
-    if (!isBoxActive || !box || e.button !== 0) return
+    if (disabled || !isBoxActive || !box || e.button !== 0) return
     e.stopPropagation()
     const pt = getSvgPoint(e)
     setDragAction({
@@ -187,9 +189,9 @@ export const SvgBoxOverlay: React.FC<SvgBoxOverlayProps> = ({
         left: 0,
         width: displayWidth,
         height: displayHeight,
-        cursor: isBoxActive ? 'crosshair' : 'default',
+        cursor: !disabled && isBoxActive ? 'crosshair' : 'default',
         userSelect: 'none',
-        pointerEvents: isBoxActive ? 'auto' : 'none',
+        pointerEvents: !disabled && isBoxActive ? 'auto' : 'none',
         opacity: isTextMode ? 0.35 : 1,
       }}
     >

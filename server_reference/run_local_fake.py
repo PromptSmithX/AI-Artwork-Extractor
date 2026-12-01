@@ -15,6 +15,7 @@ import uvicorn
 
 from server_reference.api import create_app
 from server_reference.fake_engines import FakePromptAssistant, FakeSam3Engine
+from server_reference.postprocess.matting_engine import FakeMattingEngine
 
 
 def main() -> None:
@@ -29,6 +30,13 @@ def main() -> None:
         default=None,
         help="Allowed CORS origin (repeatable, defaults to http://localhost:5173 and http://127.0.0.1:5173)",
     )
+    parser.add_argument(
+        "--enable-matting",
+        dest="enable_matting",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable edge refinement with FakeMattingEngine (default: True)",
+    )
 
     args = parser.parse_args()
 
@@ -41,6 +49,7 @@ def main() -> None:
 
     fake_sam = FakeSam3Engine(device="cpu")
     fake_assistant = FakePromptAssistant(available=True, loaded=True)
+    fake_matting = FakeMattingEngine() if args.enable_matting else None
 
     cors_origins = (
         args.cors_origin
@@ -51,6 +60,8 @@ def main() -> None:
     app = create_app(
         sam_engine=fake_sam,
         assistant=fake_assistant,
+        matting_engine=fake_matting,
+        enable_matting=args.enable_matting,
         api_token=token,
         cors_origins=cors_origins,
     )

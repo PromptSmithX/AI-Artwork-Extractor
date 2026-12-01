@@ -34,7 +34,7 @@ class SubclassPromptAssistant(QwenPromptAssistant):
         self.model = MagicMock()
         self.processor = MagicMock()
 
-    def _generate(self, messages: list[dict[str, Any]]) -> str:
+    def _generate(self, messages: list[dict[str, Any]]) -> tuple[str, int]:
         self.call_count += 1
         self.received_messages.append(messages)
         if not self.outputs:
@@ -42,7 +42,13 @@ class SubclassPromptAssistant(QwenPromptAssistant):
         next_output = self.outputs.pop(0)
         if isinstance(next_output, Exception):
             raise next_output
-        return next_output
+        if isinstance(next_output, tuple):
+            text, tokens = next_output
+            self._last_num_new_tokens = int(tokens)
+            return text, int(tokens)
+        tokens = getattr(self, "mock_tokens", len(next_output.split()))
+        self._last_num_new_tokens = int(tokens)
+        return next_output, int(tokens)
 
 
 def test_init_defaults():
@@ -54,7 +60,7 @@ def test_init_defaults():
     assert asst.loaded is False
     assert asst.min_free_vram_gb == 5.0
     assert asst.max_image_side == 768
-    assert asst.max_new_tokens == 160
+    assert asst.max_new_tokens == 448
     assert asst.device == "cuda"
     assert asst.last_error == ""
 
@@ -109,7 +115,7 @@ def test_suggest_success():
 
 
 def test_suggest_retry_then_success():
-    """Model returns non-JSON on 1st turn, then valid JSON on retry turn."""
+    """Model returns non-JSON on 1st turn -> raises PromptAssistantOutputError with exactly 1 call (no retry)."""
     invalid_json = "I cannot determine the patch. Here is what I think: maybe a flower."
     valid_json = """{
         "target_description": "Flower motif",
@@ -121,37 +127,27 @@ def test_suggest_retry_then_success():
     asst = SubclassPromptAssistant(outputs=[invalid_json, valid_json])
     img = Image.new("RGB", (100, 100), "red")
 
-    res = asst.suggest(img, "Lấy bông hoa")
+    with pytest.raises(PromptAssistantOutputError):
+        asst.suggest(img, "Lấy bông hoa")
 
-    assert asst.call_count == 2
-    assert res.scope == Scope.INNER_ARTWORK
-    assert res.sam_prompt == "embroidered red flower"
-
-    # Verify retry messages structure
-    retry_msgs = asst.received_messages[1]
-    assert len(retry_msgs) == 4
-    assert retry_msgs[0]["role"] == "system"
-    assert retry_msgs[1]["role"] == "user"
-    assert retry_msgs[2]["role"] == "assistant"
-    assert retry_msgs[2]["content"][0]["text"] == invalid_json
-    assert retry_msgs[3]["role"] == "user"
-    assert retry_msgs[3]["content"][0]["text"] == "Return valid JSON only, matching the schema."
+    assert asst.call_count == 1
+    assert len(asst.received_messages) == 1
 
 
 def test_suggest_double_failure_raises_output_error():
-    """Model returns invalid JSON on both attempts -> raises PromptAssistantOutputError."""
-    asst = SubclassPromptAssistant(outputs=["Not JSON at all", "Still not valid JSON"])
+    """Model returns invalid JSON -> raises PromptAssistantOutputError on single attempt."""
+    asst = SubclassPromptAssistant(outputs=["Not JSON at all"])
     img = Image.new("RGB", (100, 100), "green")
 
-    with pytest.raises(PromptAssistantOutputError, match="failed to produce valid JSON after retry"):
+    with pytest.raises(PromptAssistantOutputError):
         asst.suggest(img, "Tách logo")
 
-    assert asst.call_count == 2
+    assert asst.call_count == 1
     assert asst.available is True  # Output error does NOT disable the assistant (unlike OOM)
 
 
 def test_suggest_vietnamese_sam_prompt_retry_then_english_accepted():
-    """Vietnamese sam_prompt on 1st turn triggers retry with English instruction, then English accepted."""
+    """Vietnamese sam_prompt on 1st turn raises PromptAssistantOutputError immediately without retry."""
     vn_json = """{
         "target_description": "Bông hoa đỏ trên túi",
         "scope": "inner_artwork",
@@ -159,50 +155,30 @@ def test_suggest_vietnamese_sam_prompt_retry_then_english_accepted():
         "alternative_prompts": ["hoa đỏ"],
         "needs_clarification": false
     }"""
-    en_json = """{
-        "target_description": "Bông hoa đỏ trên túi",
-        "scope": "inner_artwork",
-        "sam_prompt": "embroidered red poppy flowers",
-        "alternative_prompts": ["red flower"],
-        "needs_clarification": false
-    }"""
-    asst = SubclassPromptAssistant(outputs=[vn_json, en_json])
+    asst = SubclassPromptAssistant(outputs=[vn_json])
     img = Image.new("RGB", (100, 100), "red")
 
-    res = asst.suggest(img, "lấy bông hoa đỏ trên túi")
+    with pytest.raises(PromptAssistantOutputError, match="must be in English"):
+        asst.suggest(img, "lấy bông hoa đỏ trên túi")
 
-    assert asst.call_count == 2
-    assert res.sam_prompt == "embroidered red poppy flowers"
-    assert res.alternative_prompts == ["red flower"]
-
-    # Verify retry prompt explicitly reminded that sam_prompt and alternative_prompts must be in English
-    retry_msgs = asst.received_messages[1]
-    assert len(retry_msgs) == 4
-    retry_user_text = retry_msgs[3]["content"][0]["text"]
-    assert "sam_prompt and alternative_prompts must be in English" in retry_user_text
+    assert asst.call_count == 1
 
 
 def test_suggest_vietnamese_sam_prompt_double_failure():
-    """Vietnamese sam_prompt on both turns raises PromptAssistantOutputError."""
-    vn_json_1 = """{
+    """Vietnamese sam_prompt raises PromptAssistantOutputError on single turn."""
+    vn_json = """{
         "target_description": "Bông hoa",
         "scope": "inner_artwork",
         "sam_prompt": "hoa thêu",
         "needs_clarification": false
     }"""
-    vn_json_2 = """{
-        "target_description": "Bông hoa",
-        "scope": "inner_artwork",
-        "sam_prompt": "bông hoa đỏ",
-        "needs_clarification": false
-    }"""
-    asst = SubclassPromptAssistant(outputs=[vn_json_1, vn_json_2])
+    asst = SubclassPromptAssistant(outputs=[vn_json])
     img = Image.new("RGB", (100, 100), "red")
 
     with pytest.raises(PromptAssistantOutputError, match="must be in English"):
         asst.suggest(img, "Lấy hoa")
 
-    assert asst.call_count == 2
+    assert asst.call_count == 1
     assert asst.available is True
 
 
@@ -243,18 +219,9 @@ def test_suggest_simulated_oom_first_call():
 
 
 def test_suggest_simulated_oom_on_retry():
-    """CUDA OOM on retry unloads model, sets available=False, and raises PromptAssistantUnavailable."""
-    invalid_json = "Not json"
-    oom_error = RuntimeError("CUDA out of memory. Tried to allocate 1.20 GiB")
-    asst = SubclassPromptAssistant(outputs=[invalid_json, oom_error])
-    img = Image.new("RGB", (100, 100), "yellow")
-
-    with pytest.raises(PromptAssistantUnavailable, match="CUDA Out of Memory during generation retry"):
-        asst.suggest(img, "Tách logo")
-
-    assert asst.available is False
-    assert asst.loaded is False
-    assert "CUDA Out of Memory" in asst.last_error
+    """Verify ASSISTANT_MAX_ATTEMPTS is 1 and single generation attempt is enforced."""
+    from server_reference.prompt_assistant_common import ASSISTANT_MAX_ATTEMPTS
+    assert ASSISTANT_MAX_ATTEMPTS == 1
 
 
 def test_downscale_keeps_aspect():
@@ -367,6 +334,10 @@ def test_generate_casts_float_inputs():
             return self
 
         def __getitem__(self, item):
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], slice):
+                start = item[1].start or 0
+                stop = item[1].stop if item[1].stop is not None else self.shape[1]
+                return FakeTensor(self._is_float, shape=(self.shape[0], max(0, stop - start)))
             return self
 
     float_tensor = FakeTensor(is_float=True)
@@ -388,9 +359,11 @@ def test_generate_casts_float_inputs():
     asst.model = fake_model
     asst.processor = fake_processor
 
-    output = asst._generate([{"role": "user", "content": "hi"}])
+    output, num_tokens = asst._generate([{"role": "user", "content": "hi"}])
 
     assert output == '{"sam_prompt": "patch"}'
+    assert num_tokens == 4
+    assert asst._last_num_new_tokens == 4
     # Floating-point tensor cast to model.dtype
     assert float_tensor.calls == [("cuda:0", "fake_float16")]
     # Non-floating-point tensor moved to device without dtype
@@ -426,4 +399,69 @@ def test_load_sets_dtype_and_calls_eval():
     assert asst.model is mock_model
     mock_model.eval.assert_called_once()
     assert mock_from_pretrained.call_args[1].get("dtype") == torch.float16
+
+
+def test_fake_prompt_assistant_empty_request():
+    """FakePromptAssistant returns valid auto suggestion for empty/whitespace request."""
+    from server_reference.fake_engines import FakePromptAssistant
+    fake = FakePromptAssistant()
+    img = Image.new("RGB", (100, 100), "white")
+
+    # Empty request
+    sug_empty = fake.suggest(img, "")
+    assert sug_empty.sam_prompt == "patch"
+    assert sug_empty.scope == Scope.ENTIRE_PATCH
+    assert "thêu" in sug_empty.target_description
+    assert sug_empty.needs_clarification is False
+
+    # Whitespace request
+    sug_ws = fake.suggest(img, "   ")
+    assert sug_ws.sam_prompt == "patch"
+    assert sug_ws.scope == Scope.ENTIRE_PATCH
+
+    # Non-empty request retains previous behaviour
+    sug_nonempty = fake.suggest(img, "Tách logo")
+    assert sug_nonempty.sam_prompt == "embroidered fabric patch"
+
+
+def test_suggest_truncation_warning_and_extended_detail():
+    """When Qwen output is invalid and new_tokens >= max_new_tokens, log warning and extend detail."""
+    truncated_json = '{"target_description": "Một bông hoa thêu trên túi vải canvas rất đẹp", "scope": "inner_artwork", "sam_prompt": "emb'
+    asst = SubclassPromptAssistant(outputs=[(truncated_json, 448)], max_new_tokens=448)
+    img = Image.new("RGB", (100, 100), "white")
+
+    with patch("server_reference.qwen_prompt_assistant.logger.warning") as mock_warn:
+        with pytest.raises(PromptAssistantOutputError) as exc_info:
+            asst.suggest(img, "Tách bông hoa")
+
+        assert "(output truncated at max_new_tokens=448)" in str(exc_info.value)
+        assert asst._last_num_new_tokens == 448
+        mock_warn.assert_called_once()
+        args = mock_warn.call_args[0]
+        assert "Qwen output invalid: %s | new_tokens=%d/%d truncated=%s | tail=%r" in args[0]
+        # args: (fmt, reason, n, max, truncated, tail)
+        assert args[2] == 448  # n
+        assert args[3] == 448  # max
+        assert args[4] is True  # truncated
+        assert args[5] == truncated_json[-300:]  # tail
+
+
+def test_suggest_invalid_not_truncated_logs_warning_without_extension():
+    """When Qwen output is invalid but new_tokens < max_new_tokens, log warning with truncated=False and do not extend detail."""
+    invalid_json = '{"not_json": true'
+    asst = SubclassPromptAssistant(outputs=[(invalid_json, 120)], max_new_tokens=448)
+    img = Image.new("RGB", (100, 100), "white")
+
+    with patch("server_reference.qwen_prompt_assistant.logger.warning") as mock_warn:
+        with pytest.raises(PromptAssistantOutputError) as exc_info:
+            asst.suggest(img, "Tách logo")
+
+        assert "(output truncated" not in str(exc_info.value)
+        assert asst._last_num_new_tokens == 120
+        mock_warn.assert_called_once()
+        args = mock_warn.call_args[0]
+        assert args[2] == 120  # n
+        assert args[3] == 448  # max
+        assert args[4] is False  # truncated
+
 

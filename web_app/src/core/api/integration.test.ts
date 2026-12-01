@@ -56,7 +56,39 @@ describe.skipIf(!isIntegrationEnabled)('integration test with fake server', () =
     // Dispose URLs
     segResult.dispose()
 
-    // 3. Wrong token check -> auth error (401)
+    // 3. Postprocess matte refinement test
+    if (firstCand.blobs.mask) {
+      const matteResult = await client.postprocessMatte({
+        image: imageBlob,
+        mask: firstCand.blobs.mask,
+        erodeKernelPx: 3,
+        dilateKernelPx: 5,
+        returnDebug: true,
+      })
+      expect(matteResult.metadata.operation).toBe('matte')
+      expect(matteResult.urls.refined_alpha).toBeDefined()
+      expect(matteResult.urls.refined_cutout).toBeDefined()
+      matteResult.dispose()
+
+      // 4. Postprocess dewarp test
+      const dewarpResult = await client.postprocessDewarp({
+        image: imageBlob,
+        alpha: firstCand.blobs.mask,
+        mode: 'perspective',
+        sourcePoints: [
+          [0, 0],
+          [1, 0],
+          [1, 1],
+          [0, 1],
+        ],
+      })
+      expect(dewarpResult.metadata.operation).toBe('dewarp')
+      expect(dewarpResult.urls.warped_rgb).toBeDefined()
+      expect(dewarpResult.urls.warped_cutout).toBeDefined()
+      dewarpResult.dispose()
+    }
+
+    // 5. Wrong token check -> auth error (401)
     const badClient = createApiClient({
       baseUrl,
       token: 'wrong-token-999',

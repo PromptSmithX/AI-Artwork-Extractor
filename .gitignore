@@ -8,3 +8,7 @@ __pycache__/
 *.zip
 .venv/
 .ipynb_checkpoints/
+
+# Local evaluation dataset and outputs (never commit product images)
+eval_images/
+eval_out*/

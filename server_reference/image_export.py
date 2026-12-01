@@ -6,13 +6,20 @@ strictly following contract §2 and project plan §5.4.
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 from typing import TYPE_CHECKING, Any, List, Optional
 
 import numpy as np
 from PIL import Image
 
-from server_reference.schemas import CandidateMeta, Mode, SegmentMetadata
+from server_reference.schemas import (
+    CandidateMeta,
+    DewarpMetadata,
+    MatteMetadata,
+    Mode,
+    SegmentMetadata,
+)
 
 if TYPE_CHECKING:
     import PIL.Image
@@ -71,7 +78,7 @@ def build_result_zip(
     result: SegResult,
     *,
     prompt: str,
-    mode: Mode,
+    mode: Mode | str,
     bbox_input: Optional[List[float]],
     threshold: float,
     elapsed_ms: int,
@@ -79,6 +86,9 @@ def build_result_zip(
     max_candidates: int = 12,
     export_profile: str = "lean",
     overlay_max_side: int = 768,
+    order_scores: Optional[Any] = None,
+    candidate_extra: Optional[List[dict]] = None,
+    auto_meta: Optional[dict] = None,
 ) -> bytes:
     """Export segmentation results into an in-memory ZIP package per contract §2.
 
@@ -108,8 +118,18 @@ def build_result_zip(
         else np.zeros((num_candidates_total, 4), dtype=np.float32)
     )
 
-    # Sort candidate indices by score descending
-    if num_candidates_total > 0 and len(scores) >= num_candidates_total:
+    # Sort candidate indices by score descending (or order_scores if given)
+    if order_scores is not None:
+        ord_arr = (
+            order_scores.reshape(-1)
+            if hasattr(order_scores, "reshape")
+            else np.array(order_scores, dtype=np.float32)
+        )
+        if num_candidates_total > 0 and len(ord_arr) >= num_candidates_total:
+            order = np.argsort(-ord_arr[:num_candidates_total])
+        else:
+            order = np.arange(num_candidates_total)
+    elif num_candidates_total > 0 and len(scores) >= num_candidates_total:
         order = np.argsort(-scores[:num_candidates_total])
     else:
         order = np.arange(num_candidates_total)
@@ -243,6 +263,10 @@ def build_result_zip(
             if crop_filename is not None:
                 files_dict["cutout_crop"] = crop_filename
 
+            extra_dict = {}
+            if candidate_extra is not None and orig_idx < len(candidate_extra):
+                extra_dict = candidate_extra[orig_idx]
+
             candidate_meta = CandidateMeta(
                 id=new_id,
                 score=score_val,
@@ -250,10 +274,15 @@ def build_result_zip(
                 mask_area_px=int(np.sum(mask)),
                 crop_box_xyxy_px=crop_box_xyxy_px,
                 files=files_dict,
+                **extra_dict,
             )
             candidates_meta.append(candidate_meta)
 
         # 5. SegmentMetadata
+        meta_kwargs = {}
+        if auto_meta is not None:
+            meta_kwargs["auto"] = auto_meta
+
         metadata = SegmentMetadata(
             prompt=prompt,
             mode=mode,
@@ -267,9 +296,142 @@ def build_result_zip(
             num_candidates=len(candidates_meta),
             num_candidates_total=num_candidates_total,
             candidates=candidates_meta,
+            **meta_kwargs,
         )
 
-        metadata_json = metadata.model_dump_json(indent=2)
+        metadata_dict = metadata.model_dump(mode="json")
+        if auto_meta is None:
+            metadata_dict.pop("auto", None)
+        if candidate_extra is None:
+            for c in metadata_dict.get("candidates", []):
+                c.pop("rank_score", None)
+                c.pop("sources", None)
+                c.pop("inside_box_ratio", None)
+
+        metadata_json = json.dumps(metadata_dict, indent=2)
         zf.writestr("result/metadata.json", metadata_json.encode("utf-8"))
 
     return zip_buffer.getvalue()
+
+
+def build_matte_zip(
+    matte_output: Any,
+    *,
+    return_debug: bool = True,
+) -> bytes:
+    """Export alpha matting results into an in-memory ZIP package.
+
+    Returns the raw ZIP bytes without creating any temporary files on disk.
+    Contains: original_mask.png, refined_alpha.png, refined_cutout.png, metadata.json,
+    plus trimap.png only when return_debug is True.
+    """
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        # 1. original_mask.png (8-bit L)
+        orig_mask_u8 = (matte_output.original_mask_crop.astype(np.uint8)) * 255
+        mask_pil = Image.fromarray(orig_mask_u8, mode="L")
+        mask_buf = io.BytesIO()
+        mask_pil.save(mask_buf, format="PNG", compress_level=1)
+        zf.writestr("original_mask.png", mask_buf.getvalue())
+
+        # 2. refined_alpha.png (8-bit L)
+        alpha_u8 = np.clip(np.round(matte_output.alpha * 255.0), 0, 255).astype(np.uint8)
+        alpha_pil = Image.fromarray(alpha_u8, mode="L")
+        alpha_buf = io.BytesIO()
+        alpha_pil.save(alpha_buf, format="PNG", compress_level=1)
+        zf.writestr("refined_alpha.png", alpha_buf.getvalue())
+
+        # 3. refined_cutout.png (RGBA crop)
+        cutout_buf = io.BytesIO()
+        matte_output.cutout.save(cutout_buf, format="PNG", compress_level=1)
+        zf.writestr("refined_cutout.png", cutout_buf.getvalue())
+
+        # 4. trimap.png (optional debug)
+        files_dict = {
+            "original_mask": "original_mask.png",
+            "refined_alpha": "refined_alpha.png",
+            "refined_cutout": "refined_cutout.png",
+        }
+        if return_debug:
+            trimap_pil = Image.fromarray(matte_output.trimap, mode="L")
+            trimap_buf = io.BytesIO()
+            trimap_pil.save(trimap_buf, format="PNG", compress_level=1)
+            zf.writestr("trimap.png", trimap_buf.getvalue())
+            files_dict["trimap"] = "trimap.png"
+
+        # 5. metadata.json
+        meta_dict = matte_output.metadata or {}
+        metadata = MatteMetadata(
+            operation="matte",
+            image_size=list(meta_dict.get("image_size", [matte_output.cutout.width, matte_output.cutout.height])),
+            crop_box_xyxy_px=list(matte_output.crop_box_xyxy_px),
+            files=files_dict,
+            warnings=list(matte_output.warnings),
+            elapsed_ms=float(meta_dict.get("elapsed_ms", 0.0)),
+            model_id=str(meta_dict.get("model_id", "")),
+            dtype=str(meta_dict.get("dtype", "float32")),
+            device=str(meta_dict.get("device", "cpu")),
+            trimap_params=dict(meta_dict.get("trimap_params", {})),
+            crop_padding_px=int(meta_dict.get("crop_padding_px", 32)),
+        )
+        zf.writestr("metadata.json", metadata.model_dump_json(indent=2).encode("utf-8"))
+
+    return zip_buffer.getvalue()
+
+
+def build_dewarp_zip(
+    dewarp_output: Any,
+) -> bytes:
+    """Export geometry dewarp results into an in-memory ZIP package.
+
+    Returns the raw ZIP bytes without creating any temporary files on disk.
+    Contains: warped_rgb.png, warped_alpha.png, warped_cutout.png, geometry.json, metadata.json.
+    """
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        # 1. warped_rgb.png
+        rgb_buf = io.BytesIO()
+        dewarp_output.rgb.save(rgb_buf, format="PNG", compress_level=1)
+        zf.writestr("warped_rgb.png", rgb_buf.getvalue())
+
+        # 2. warped_alpha.png (8-bit L)
+        alpha_u8 = np.clip(np.round(dewarp_output.alpha * 255.0), 0, 255).astype(np.uint8)
+        alpha_pil = Image.fromarray(alpha_u8, mode="L")
+        alpha_buf = io.BytesIO()
+        alpha_pil.save(alpha_buf, format="PNG", compress_level=1)
+        zf.writestr("warped_alpha.png", alpha_buf.getvalue())
+
+        # 3. warped_cutout.png (RGBA)
+        cutout_buf = io.BytesIO()
+        dewarp_output.cutout.save(cutout_buf, format="PNG", compress_level=1)
+        zf.writestr("warped_cutout.png", cutout_buf.getvalue())
+
+        # 4. geometry.json
+        geometry_json = json.dumps(dewarp_output.geometry, indent=2)
+        zf.writestr("geometry.json", geometry_json.encode("utf-8"))
+
+        # 5. metadata.json
+        files_dict = {
+            "warped_rgb": "warped_rgb.png",
+            "warped_alpha": "warped_alpha.png",
+            "warped_cutout": "warped_cutout.png",
+            "geometry": "geometry.json",
+        }
+        meta_dict = dewarp_output.metadata or {}
+        metadata = DewarpMetadata(
+            operation="dewarp",
+            mode=str(meta_dict.get("mode", "perspective")),
+            image_size=list(meta_dict.get("image_size", [dewarp_output.rgb.width, dewarp_output.rgb.height])),
+            crop_box_xyxy_px=meta_dict.get("crop_box_xyxy_px", None),
+            output_size=list(meta_dict.get("output_size", [dewarp_output.rgb.width, dewarp_output.rgb.height])),
+            files=files_dict,
+            warnings=list(meta_dict.get("warnings", [])),
+            elapsed_ms=float(meta_dict.get("elapsed_ms", 0.0)),
+            interpolation=str(meta_dict.get("interpolation", "linear")),
+            geometry=dict(dewarp_output.geometry),
+            auto_detection=meta_dict.get("auto_detection", None),
+        )
+        zf.writestr("metadata.json", metadata.model_dump_json(indent=2).encode("utf-8"))
+
+    return zip_buffer.getvalue()
+

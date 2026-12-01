@@ -15,6 +15,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
     { keys: [<Kbd key="esc">Esc</Kbd>, <span key="or2">/</span>, <Kbd key="del">Delete</Kbd>], desc: 'Xóa khung Box đang vẽ trên Canvas' },
     { keys: [<Kbd key="left">←</Kbd>, <Kbd key="right">→</Kbd>], desc: 'Duyệt chuyển đổi giữa các Mask Candidate' },
     { keys: [<Kbd key="f">F</Kbd>], desc: 'Fit ảnh vừa vặn khung nhìn Canvas' },
+    { keys: [<Kbd key="p">P</Kbd>], desc: 'Bật/tắt chế độ Flatten artwork (khi chọn candidate)' },
     { keys: [<Kbd key="space">Space</Kbd>, <span key="plus">+</span>, <span key="drag">Kéo chuột</span>], desc: 'Di chuyển Canvas (Pan)' },
     { keys: [<Kbd key="q">?</Kbd>], desc: 'Mở bảng phím tắt này' },
   ]

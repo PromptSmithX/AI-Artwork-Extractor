@@ -77,6 +77,38 @@ def _to_numpy_masks(mask_tensor: Any, target_size: tuple[int, int]) -> np.ndarra
     return resized_masks
 
 
+def _output_to_seg_result(output: Any, target_size: tuple[int, int]) -> SegResult:
+    """Convert processor output dict to SegResult."""
+    w, h = target_size
+    if output is None or "scores" not in output or len(output["scores"]) == 0:
+        return SegResult(
+            masks=np.zeros((0, h, w), dtype=bool),
+            boxes_xyxy=np.zeros((0, 4), dtype=np.float32),
+            scores=np.zeros((0,), dtype=np.float32),
+        )
+
+    masks = _to_numpy_masks(output["masks"], (w, h))
+    if hasattr(output["boxes"], "detach"):
+        boxes = output["boxes"].detach().float().cpu().numpy().astype(np.float32)
+    else:
+        boxes = np.asarray(output["boxes"], dtype=np.float32)
+
+    if hasattr(output["scores"], "detach"):
+        scores = output["scores"].detach().float().cpu().numpy().reshape(-1).astype(np.float32)
+    else:
+        scores = (
+            np.asarray(output["scores"], dtype=np.float32).reshape(-1)
+            if len(output["scores"]) > 0
+            else np.zeros((0,), dtype=np.float32)
+        )
+
+    return SegResult(
+        masks=masks,
+        boxes_xyxy=boxes,
+        scores=scores,
+    )
+
+
 class Sam3Engine:
     """SAM 3 inference engine wrapper."""
 
@@ -164,23 +196,75 @@ class Sam3Engine:
                 else:
                     raise ValueError(f"Unsupported mode: {mode}")
 
+            return _output_to_seg_result(output, (image.width, image.height))
+        finally:
+            if has_thresh_attr and orig_thresh is not None:
+                self._processor.confidence_threshold = orig_thresh
+
+    def segment_multi(
+        self,
+        image: PIL.Image.Image,
+        prompts: list[str],
+        box_cxcywh_norm: Optional[list[float]] = None,
+        threshold: Optional[float] = None,
+    ) -> list[tuple[str, SegResult]]:
+        """Run multi-prompt and box exemplar segmentation on a single image encoding.
+
+        Returns list of (prompt_string, SegResult) pairs. Box prompt is tagged '[box]'.
+        """
+        if not self.loaded:
+            raise RuntimeError("Sam3Engine is not loaded. Call load() first.")
+
+        import torch
+
+        target_thresh = threshold if threshold is not None else self.confidence_threshold
+        has_thresh_attr = hasattr(self._processor, "confidence_threshold")
+        orig_thresh = getattr(self._processor, "confidence_threshold", None) if has_thresh_attr else None
+
+        try:
+            if has_thresh_attr and threshold is not None:
+                self._processor.confidence_threshold = target_thresh
+
+            if self.device.startswith("cuda") and torch.cuda.is_available():
+                amp_ctx = torch.autocast(device_type="cuda", dtype=torch.float16)
+            else:
+                amp_ctx = contextlib.nullcontext()
+
+            results: list[tuple[str, SegResult]] = []
             w, h = image.width, image.height
-            if output is None or "scores" not in output or len(output["scores"]) == 0:
-                return SegResult(
-                    masks=np.zeros((0, h, w), dtype=bool),
-                    boxes_xyxy=np.zeros((0, 4), dtype=np.float32),
-                    scores=np.zeros((0,), dtype=np.float32),
-                )
 
-            masks = _to_numpy_masks(output["masks"], (w, h))
-            boxes = output["boxes"].detach().float().cpu().numpy().astype(np.float32)
-            scores = output["scores"].detach().float().cpu().numpy().reshape(-1).astype(np.float32)
+            with torch.inference_mode(), amp_ctx:
+                # Call set_image ONCE inside inference context
+                image_state = self._processor.set_image(image)
 
-            return SegResult(
-                masks=masks,
-                boxes_xyxy=boxes,
-                scores=scores,
-            )
+                def _reset_prompts(state: Any) -> Any:
+                    if hasattr(self._processor, "reset_all_prompts"):
+                        self._processor.reset_all_prompts(state)
+                        return state
+                    return self._processor.set_image(image)
+
+                # For each prompt: clear previous prompts, set_text_prompt
+                for p in prompts:
+                    p_clean = p.strip() if p else ""
+                    if not p_clean:
+                        continue
+                    image_state = _reset_prompts(image_state)
+                    output = self._processor.set_text_prompt(state=image_state, prompt=p_clean)
+                    seg_res = _output_to_seg_result(output, (w, h))
+                    results.append((p_clean, seg_res))
+
+                # If box is given: reset, add_geometric_prompt only (box exemplar), tag "[box]"
+                if box_cxcywh_norm is not None:
+                    image_state = _reset_prompts(image_state)
+                    output = self._processor.add_geometric_prompt(
+                        state=image_state,
+                        box=box_cxcywh_norm,
+                        label=True,
+                    )
+                    seg_res = _output_to_seg_result(output, (w, h))
+                    results.append(("[box]", seg_res))
+
+            return results
         finally:
             if has_thresh_attr and orig_thresh is not None:
                 self._processor.confidence_threshold = orig_thresh

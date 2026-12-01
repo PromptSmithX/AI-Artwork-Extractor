@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 import urllib.request
-from typing import Any, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 logger = logging.getLogger("colab.server_main")
 
@@ -38,6 +38,7 @@ def build_assistant(
     enabled: bool = True,
     min_free_vram_gb: float = 5.0,
     device: str = "cuda",
+    max_new_tokens: int = 448,
 ) -> Any:
     """Build and optionally load QwenPromptAssistant in 4-bit mode.
 
@@ -60,7 +61,7 @@ def build_assistant(
         enabled=enabled,
         min_free_vram_gb=min_free_vram_gb,
         max_image_side=768,
-        max_new_tokens=160,
+        max_new_tokens=max_new_tokens,
         device=device,
     )
     if enabled:
@@ -73,11 +74,105 @@ def build_assistant(
     return assistant
 
 
+def build_matting_engine(
+    enabled: bool,
+    model_id: str,
+    max_side: int | None,
+    device: str = "cuda",
+) -> Any:
+    """Build a MattingEngine without loading weights.
+
+    Returns None when enabled is False.
+    NEVER calls engine.load() — loading is deferred until first explicit refine request.
+    """
+    if not enabled:
+        return None
+    from server_reference.postprocess.matting_engine import MattingEngine
+
+    return MattingEngine(
+        model_id=model_id,
+        device=device,
+        max_side=max_side,
+    )
+
+
+def prefetch_matting_weights(model_id: str) -> None:
+    """Download matting model weights to Hugging Face cache so lazy load does not download in-request.
+
+    Imports huggingface_hub lazily.
+    """
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(repo_id=model_id)
+
+
+def make_before_matting_hook(
+    assistant: Any,
+    *,
+    min_free_vram_gb: float,
+    free_vram_fn: Optional[Callable[[], Any]] = None,
+    logger: Optional[logging.Logger] = None,
+) -> Callable[[], None]:
+    """Create a before_matting hook enforcing VRAM policy per brief §3.6.
+
+    If free VRAM is below threshold and the assistant is loaded, unloads the assistant
+    and logs it. Never touches SAM 3. Calls torch.cuda.empty_cache() afterwards when available.
+    """
+    hook_logger = logger or logging.getLogger("colab.server_main")
+
+    def _hook() -> None:
+        free_gb: Optional[float] = None
+        if free_vram_fn is not None:
+            try:
+                res = free_vram_fn()
+                if res is not None:
+                    if isinstance(res, (tuple, list)):
+                        free_gb = float(res[0]) / (1024 ** 3)
+                    elif isinstance(res, (int, float)):
+                        free_gb = float(res) / (1024 ** 3) if res > 1024 else float(res)
+            except Exception as err:
+                hook_logger.warning("Error measuring free VRAM from free_vram_fn: %s", err)
+                return
+        else:
+            try:
+                import torch
+
+                if not torch.cuda.is_available():
+                    return  # No-op when CUDA is unavailable
+                free_bytes, _ = torch.cuda.mem_get_info()
+                free_gb = float(free_bytes) / (1024 ** 3)
+            except Exception:
+                return  # No-op
+
+        if free_gb is not None and free_gb < min_free_vram_gb:
+            if assistant is not None and getattr(assistant, "loaded", False):
+                try:
+                    assistant.unload()
+                    hook_logger.info(
+                        "Free VRAM (%.2f GB) below threshold (%.2f GB); unloaded prompt assistant.",
+                        free_gb,
+                        min_free_vram_gb,
+                    )
+                except Exception as err:
+                    hook_logger.warning("Failed to unload prompt assistant: %s", err)
+
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    return _hook
+
+
 def start_uvicorn(
     app: Any,
     host: str = "127.0.0.1",
     port: int = 8000,
     timeout: float = 30.0,
+    log_file: str | None = "/content/server.log",
 ) -> Tuple[Any, threading.Thread]:
     """Start uvicorn server in a daemon background thread and wait for /health response."""
     import requests
@@ -90,6 +185,48 @@ def start_uvicorn(
         log_level="info",
         loop="asyncio",
     )
+
+    if log_file:
+        log_path = os.path.abspath(log_file)
+        log_dir = os.path.dirname(log_path)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+
+        target_loggers = [
+            logging.getLogger("uvicorn"),
+            logging.getLogger("uvicorn.error"),
+            logging.getLogger("uvicorn.access"),
+            logging.getLogger("server_reference"),
+        ]
+        logging.getLogger("server_reference").setLevel(logging.INFO)
+
+        existing_handler: logging.FileHandler | None = None
+        for lg in target_loggers:
+            for h in lg.handlers:
+                if isinstance(h, logging.FileHandler) and getattr(h, "baseFilename", None):
+                    if os.path.abspath(h.baseFilename) == log_path:
+                        existing_handler = h
+                        break
+            if existing_handler is not None:
+                break
+
+        if existing_handler is not None:
+            file_handler = existing_handler
+        else:
+            file_handler = logging.FileHandler(log_path, encoding="utf-8")
+            file_handler.setLevel(logging.INFO)
+            file_handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+            )
+
+        for lg in target_loggers:
+            if not any(
+                isinstance(h, logging.FileHandler)
+                and getattr(h, "baseFilename", None)
+                and os.path.abspath(h.baseFilename) == log_path
+                for h in lg.handlers
+            ):
+                lg.addHandler(file_handler)
     server = uvicorn.Server(config=config)
     thread = threading.Thread(target=server.run, daemon=True, name="uvicorn-worker-thread")
     thread.start()

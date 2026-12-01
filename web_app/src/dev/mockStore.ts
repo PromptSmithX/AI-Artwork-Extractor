@@ -87,6 +87,9 @@ export const SAMPLE_HEALTH: HealthResponse = {
   qwen_loaded: true,
   prompt_assistant_available: true,
   busy: false,
+  matting_enabled: true,
+  matting_loaded: true,
+  dewarp_available: true,
 }
 
 export function createMockCandidates(): CandidateAssets[] {
@@ -280,6 +283,15 @@ export function initializeMockStore() {
         suggestStatus: 'success',
         prompt: SAMPLE_SUGGESTION.sam_prompt,
       })
+    },
+
+    autoExtract: async () => {
+      await useAppStore.getState().askAssistant()
+      const s = useAppStore.getState().suggestion
+      if (s?.sam_prompt && !s.needs_clarification) {
+        useAppStore.setState({ mode: 'text', prompt: s.sam_prompt })
+        await useAppStore.getState().runSegmentation()
+      }
     },
 
     usePrompt: (prompt: string) => {

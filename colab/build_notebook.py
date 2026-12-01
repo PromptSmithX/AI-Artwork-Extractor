@@ -130,6 +130,7 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
             "# ==============================================================================\n"
             "ENABLE_QWEN = True               # Bật/tắt Qwen Prompt Assistant\n"
             "QWEN_MIN_FREE_VRAM_GB = 5.0     # Ngưỡng VRAM trống tối thiểu để nạp Qwen (GB)\n"
+            "QWEN_MAX_NEW_TOKENS = 448        # Số token output tối đa cho Qwen assistant\n"
             "USE_DRIVE_CACHE = False          # Lưu checkpoint Hugging Face vào Google Drive\n"
             "MAX_UPLOAD_MB = 20               # Giới hạn dung lượng file ảnh upload (MB)\n"
             "DEFAULT_THRESHOLD = 0.35         # Ngưỡng confidence threshold mặc định cho SAM 3\n"
@@ -137,17 +138,28 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
             "OVERLAY_MAX_SIDE = 768           # Kích thước cạnh tối đa của overlay preview (lean profile)\n"
             "CORS_ORIGINS = [\"http://localhost:5173\", \"http://127.0.0.1:5173\"]  # Origins cho phép kết nối Web UI\n"
             "SAM_DEVICE = \"cuda\"              # Thiết bị chạy SAM 3 (\"cuda\" hoặc \"cpu\")\n"
+            "ENABLE_VITMATTE = False          # Bật/tắt Edge Refinement (ViTMatte-S)\n"
+            "VITMATTE_MODEL_ID = \"hustvl/vitmatte-small-composition-1k\"  # Centralised model id cho ViTMatte\n"
+            "VITMATTE_MAX_SIDE = 1536         # Giới hạn cạnh input matting (resize nếu lớn hơn; metadata ghi lại)\n"
+            "VITMATTE_MIN_FREE_VRAM_GB = 1.5  # Ngưỡng VRAM trống tối thiểu; nếu thiếu thì unload Qwen trước khi matting (GB)\n"
+            "MAX_POSTPROCESS_SIDE = 4096      # Giới hạn kích thước cạnh ảnh cho postprocess (px)\n"
             "\n"
             "print(\"Cấu hình runtime đã được thiết lập:\")\n"
             "print(f\"  ENABLE_QWEN           : {ENABLE_QWEN}\")\n"
             "print(f\"  QWEN_MIN_FREE_VRAM_GB : {QWEN_MIN_FREE_VRAM_GB} GB\")\n"
+            "print(f\"  QWEN_MAX_NEW_TOKENS   : {QWEN_MAX_NEW_TOKENS}\")\n"
             "print(f\"  USE_DRIVE_CACHE       : {USE_DRIVE_CACHE}\")\n"
             "print(f\"  MAX_UPLOAD_MB         : {MAX_UPLOAD_MB} MB\")\n"
             "print(f\"  DEFAULT_THRESHOLD     : {DEFAULT_THRESHOLD}\")\n"
             "print(f\"  MAX_CANDIDATES        : {MAX_CANDIDATES}\")\n"
             "print(f\"  OVERLAY_MAX_SIDE      : {OVERLAY_MAX_SIDE}\")\n"
             "print(f\"  CORS_ORIGINS          : {CORS_ORIGINS}\")\n"
-            "print(f\"  SAM_DEVICE            : {SAM_DEVICE}\")\n",
+            "print(f\"  SAM_DEVICE            : {SAM_DEVICE}\")\n"
+            "print(f\"  ENABLE_VITMATTE       : {ENABLE_VITMATTE}\")\n"
+            "print(f\"  VITMATTE_MODEL_ID     : {VITMATTE_MODEL_ID}\")\n"
+            "print(f\"  VITMATTE_MAX_SIDE     : {VITMATTE_MAX_SIDE}\")\n"
+            "print(f\"  VITMATTE_MIN_FREE_VRAM_GB : {VITMATTE_MIN_FREE_VRAM_GB} GB\")\n"
+            "print(f\"  MAX_POSTPROCESS_SIDE  : {MAX_POSTPROCESS_SIDE}\")\n",
             next_id("code_config"),
         )
     )
@@ -309,23 +321,42 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
         )
     )
 
+    # Collect all python files under server_reference recursively (excluding __pycache__)
+    py_files = sorted(
+        [p for p in server_ref_dir.rglob("*.py") if "__pycache__" not in p.parts],
+        key=lambda p: p.relative_to(server_ref_dir).as_posix(),
+    )
+
+    # Collect subdirectories to create
+    subdirs = sorted({
+        p.relative_to(server_ref_dir).parent.as_posix()
+        for p in py_files
+        if p.parent != server_ref_dir
+    })
+
+    prep_lines = [
+        "import os",
+        "os.makedirs(\"/content/server_reference\", exist_ok=True)",
+    ]
+    for sdir in subdirs:
+        prep_lines.append(f"os.makedirs(\"/content/server_reference/{sdir}\", exist_ok=True)")
+    prep_lines.append("print(\"Created /content/server_reference and subdirectories.\")\n")
+
     # Prep directory cell
     cells.append(
         _make_code_cell(
-            "import os\n"
-            "os.makedirs(\"/content/server_reference\", exist_ok=True)\n"
-            "print(\"Created /content/server_reference directory.\")\n",
+            "\n".join(prep_lines),
             next_id("code_prep_dir"),
         )
     )
 
-    # Embed server_reference/*.py files in alphabetical order
-    py_files = sorted(server_ref_dir.glob("*.py"))
+    # Embed server_reference/**/*.py files in deterministic order
     for py_path in py_files:
+        rel_posix = py_path.relative_to(server_ref_dir).as_posix()
         content = py_path.read_text(encoding="utf-8").replace("\r\n", "\n")
-        fname = py_path.name
-        code_body = f"%%writefile /content/server_reference/{fname}\n{content}"
-        cells.append(_make_code_cell(code_body, next_id(f"write_{fname.replace('.', '_')}")))
+        code_body = f"%%writefile /content/server_reference/{rel_posix}\n{content}"
+        cell_id_suffix = rel_posix.replace("/", "_").replace(".", "_")
+        cells.append(_make_code_cell(code_body, next_id(f"write_{cell_id_suffix}")))
 
     # Embed colab/server_main.py if present
     if server_main_path.is_file():
@@ -459,6 +490,7 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
             "            model_id=\"Qwen/Qwen3-VL-4B-Instruct\",\n"
             "            enabled=ENABLE_QWEN,\n"
             "            min_free_vram_gb=QWEN_MIN_FREE_VRAM_GB,\n"
+            "            max_new_tokens=QWEN_MAX_NEW_TOKENS,\n"
             "            device=\"cuda\",\n"
             "        )\n"
             "        if assistant.loaded:\n"
@@ -520,10 +552,65 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
         )
     )
 
+    # 10. Edge Refinement (ViTMatte-S) — tùy chọn
+    cells.append(
+        _make_markdown_cell(
+            "## 10. Edge Refinement (ViTMatte-S) — tùy chọn\n"
+            "\n"
+            "Tính năng tinh chỉnh đường biên (Edge Refinement với ViTMatte-S) và làm phẳng hình học (Dewarping) "
+            "hoàn toàn là tùy chọn (opt-in). Kết quả cutout gốc từ SAM 3 luôn luôn được giữ lại và có thể quay về bất kỳ lúc nào.\n"
+            "\n"
+            "Khi `ENABLE_VITMATTE = True`, trọng số của mô hình sẽ được tải trước vào Hugging Face cache, "
+            "nhưng mô hình chỉ được nạp lên GPU khi người dùng gửi yêu cầu refine đầu tiên (lazy load). "
+            "Trước khi matting, `before_matting` hook sẽ kiểm tra VRAM và tự động giải phóng Qwen nếu dung lượng VRAM trống dưới `VITMATTE_MIN_FREE_VRAM_GB`.",
+            next_id("h_vitmatte"),
+        )
+    )
+    cells.append(
+        _make_code_cell(
+            "import server_main\n"
+            "\n"
+            "if ENABLE_VITMATTE:\n"
+            "    import transformers\n"
+            "    print(f\"Transformers version: {transformers.__version__}\")\n"
+            "    try:\n"
+            "        from transformers import VitMatteForImageMatting\n"
+            "        vitmatte_ok = True\n"
+            "    except ImportError:\n"
+            "        vitmatte_ok = False\n"
+            "        print(\"CẢNH BÁO: VitMatteForImageMatting không import được trong môi trường hiện tại.\")\n"
+            "        print(\"Vui lòng không tự động pip-upgrade transformers để tránh gây lỗi SAM 3/Qwen.\")\n"
+            "\n"
+            "    if vitmatte_ok:\n"
+            "        print(f\"Prefetching ViTMatte weights ({VITMATTE_MODEL_ID})...\")\n"
+            "        server_main.prefetch_matting_weights(VITMATTE_MODEL_ID)\n"
+            "        matting_engine = server_main.build_matting_engine(\n"
+            "            enabled=True,\n"
+            "            model_id=VITMATTE_MODEL_ID,\n"
+            "            max_side=VITMATTE_MAX_SIDE,\n"
+            "            device=\"cuda\",\n"
+            "        )\n"
+            "        before_matting = server_main.make_before_matting_hook(\n"
+            "            assistant=globals().get(\"assistant\"),\n"
+            "            min_free_vram_gb=VITMATTE_MIN_FREE_VRAM_GB,\n"
+            "        )\n"
+            "        print(\"ViTMatte-S engine initialized (lazy loading on first refine request).\")\n"
+            "    else:\n"
+            "        matting_engine = None\n"
+            "        before_matting = None\n"
+            "        print(\"Edge Refinement bị tắt do thiếu VitMatteForImageMatting.\")\n"
+            "else:\n"
+            "    matting_engine = None\n"
+            "    before_matting = None\n"
+            "    print(\"Edge Refinement (ViTMatte-S) đang tắt (ENABLE_VITMATTE = False). Tính năng là tùy chọn.\")\n",
+            next_id("code_vitmatte"),
+        )
+    )
+
     # 11. Server Config (Uses MAX_UPLOAD_MB and DEFAULT_THRESHOLD from 1b)
     cells.append(
         _make_markdown_cell(
-            "## 10. Cấu hình bảo mật và tham số Server\n"
+            "## 11. Cấu hình bảo mật và tham số Server\n"
             "\n"
             "Tạo Bearer Token ngẫu nhiên (hoặc đọc từ Colab Secret `ARTWORK_API_TOKEN`). "
             "`MAX_UPLOAD_MB` và `DEFAULT_THRESHOLD` được lấy từ cấu hình chung ở Mục 1b.",
@@ -555,7 +642,7 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     # 12. Start Uvicorn via server_main.start_uvicorn with re-run safety
     cells.append(
         _make_markdown_cell(
-            "## 11. Khởi chạy FastAPI & Uvicorn (Daemon Background Thread)\n"
+            "## 12. Khởi chạy FastAPI & Uvicorn (Daemon Background Thread)\n"
             "\n"
             "Khởi tạo FastAPI app và gọi `server_main.start_uvicorn(...)` để chạy uvicorn trong background thread. "
             "Tự động dừng server cũ và đợi giải phóng port 8000 nếu cell được chạy lại.",
@@ -583,6 +670,10 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
             "    max_candidates=MAX_CANDIDATES,\n"
             "    cors_origins=CORS_ORIGINS,\n"
             "    overlay_max_side=OVERLAY_MAX_SIDE,\n"
+            "    matting_engine=globals().get(\"matting_engine\"),\n"
+            "    enable_matting=globals().get(\"ENABLE_VITMATTE\", False),\n"
+            "    before_matting=globals().get(\"before_matting\"),\n"
+            "    max_postprocess_side=globals().get(\"MAX_POSTPROCESS_SIDE\", 4096),\n"
             ")\n"
             "\n"
             "print(\"Starting Uvicorn server in background thread via server_main.start_uvicorn...\")\n"
@@ -600,7 +691,7 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     # 13. Cloudflared Tunnel via server_main.start_cloudflared
     cells.append(
         _make_markdown_cell(
-            "## 12. Cài đặt và khởi chạy Cloudflare Quick Tunnel\n"
+            "## 13. Cài đặt và khởi chạy Cloudflare Quick Tunnel\n"
             "\n"
             "Gọi `server_main.start_cloudflared(...)` để tải binary (nếu chưa có), cấp quyền thực thi và mở tunnel. "
             "Tự động dừng tunnel cũ nếu cell được chạy lại và trích xuất public URL `https://*.trycloudflare.com`.",
@@ -631,7 +722,7 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     # 14. Print URL, Token, .env lines, curl commands
     cells.append(
         _make_markdown_cell(
-            "## 13. Thông tin kết nối & Cấu hình cho Web UI\n"
+            "## 14. Thông tin kết nối & Cấu hình cho Web UI\n"
             "\n"
             "Sao chép thông tin URL và Bearer Token để dán vào hộp thoại kết nối trên Web UI ('Cài đặt kết nối API').",
             next_id("h_connect_info"),
@@ -671,7 +762,7 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     # 15. External Check
     cells.append(
         _make_markdown_cell(
-            "## 14. Kiểm tra Endpoint qua Public Tunnel\n"
+            "## 15. Kiểm tra Endpoint qua Public Tunnel\n"
             "\n"
             "Gửi request `/health` và request `/api/v1/segment` thử nghiệm qua đường tunnel công khai.",
             next_id("h_ext_check"),
@@ -710,10 +801,102 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
         )
     )
 
-    # 16. Stop Server and Tunnel via server_main.stop_server_and_tunnel with thread waiting
+    # 16. Post-processing Smoke Test (Dewarp & Matte)
     cells.append(
         _make_markdown_cell(
-            "## 15. Dừng Server và Cloudflare Tunnel\n"
+            "## 16. Kiểm tra Endpoint Post-processing qua Public Tunnel (Dewarp & Matte)\n"
+            "\n"
+            "Smoke test kiểm tra endpoint làm phẳng hình học `/api/v1/postprocess/dewarp` (luôn chạy, không cần GPU model) "
+            "và endpoint tinh chỉnh viền `/api/v1/postprocess/matte` (tùy chọn, chỉ chạy khi `ENABLE_VITMATTE = True`). "
+            "Lưu ý: các tính năng post-processing là tùy chọn (opt-in) và kết quả SAM 3 gốc luôn được giữ lại. "
+            "Kết quả in ra HTTP status, thời gian phản hồi và danh sách các file trong file ZIP (không bao giờ in token).",
+            next_id("h_postprocess_check"),
+        )
+    )
+    cells.append(
+        _make_code_cell(
+            "import io, json, os, time, zipfile, requests\n"
+            "from PIL import Image, ImageDraw\n"
+            "\n"
+            "smoke_img_file = \"/content/smoke_sample.png\"\n"
+            "smoke_mask_file = \"/content/smoke_mask.png\"\n"
+            "\n"
+            "# Chuẩn bị mask nhị phân tương ứng với smoke_sample.png (vùng đỏ 150..450)\n"
+            "if not os.path.exists(smoke_mask_file):\n"
+            "    smoke_mask = Image.new(\"L\", (600, 600), color=0)\n"
+            "    mask_draw = ImageDraw.Draw(smoke_mask)\n"
+            "    mask_draw.rectangle([150, 150, 450, 450], fill=255)\n"
+            "    smoke_mask.save(smoke_mask_file)\n"
+            "\n"
+            "if \"tunnel_url\" in globals() and tunnel_url and os.path.exists(smoke_img_file):\n"
+            "    # 1. Perspective Dewarp Smoke Test (luôn chạy, không cần model GPU)\n"
+            "    print(\"Testing /api/v1/postprocess/dewarp (perspective)...\\n\")\n"
+            "    t0 = time.time()\n"
+            "    try:\n"
+            "        with open(smoke_img_file, \"rb\") as f_img, open(smoke_mask_file, \"rb\") as f_alpha:\n"
+            "            dewarp_resp = requests.post(\n"
+            "                f\"{tunnel_url}/api/v1/postprocess/dewarp\",\n"
+            "                headers={\"Authorization\": f\"Bearer {API_TOKEN}\"},\n"
+            "                files={\n"
+            "                    \"image\": (\"smoke_sample.png\", f_img, \"image/png\"),\n"
+            "                    \"alpha\": (\"smoke_mask.png\", f_alpha, \"image/png\"),\n"
+            "                },\n"
+            "                data={\n"
+            "                    \"mode\": \"perspective\",\n"
+            "                    \"source_points\": json.dumps([[150, 150], [450, 150], [450, 450], [150, 450]]),\n"
+            "                    \"interpolation\": \"linear\",\n"
+            "                },\n"
+            "                timeout=30,\n"
+            "            )\n"
+            "        dewarp_elapsed = time.time() - t0\n"
+            "        print(f\"Dewarp test status: {dewarp_resp.status_code} (elapsed: {dewarp_elapsed:.2f}s)\")\n"
+            "        if dewarp_resp.status_code == 200:\n"
+            "            with zipfile.ZipFile(io.BytesIO(dewarp_resp.content)) as zf:\n"
+            "                print(f\"Dewarp ZIP files: {zf.namelist()}\")\n"
+            "        else:\n"
+            "            print(f\"Dewarp test error detail: {dewarp_resp.text}\")\n"
+            "    except Exception as e:\n"
+            "        print(f\"Dewarp test failed: {e}\")\n"
+            "\n"
+            "    # 2. ViTMatte Edge Refinement Smoke Test (chỉ chạy khi ENABLE_VITMATTE = True)\n"
+            "    if globals().get(\"ENABLE_VITMATTE\", False):\n"
+            "        print(\"\\nTesting /api/v1/postprocess/matte (ViTMatte-S)...\\n\")\n"
+            "        t0 = time.time()\n"
+            "        try:\n"
+            "            with open(smoke_img_file, \"rb\") as f_img, open(smoke_mask_file, \"rb\") as f_mask:\n"
+            "                matte_resp = requests.post(\n"
+            "                    f\"{tunnel_url}/api/v1/postprocess/matte\",\n"
+            "                    headers={\"Authorization\": f\"Bearer {API_TOKEN}\"},\n"
+            "                    files={\n"
+            "                        \"image\": (\"smoke_sample.png\", f_img, \"image/png\"),\n"
+            "                        \"mask\": (\"smoke_mask.png\", f_mask, \"image/png\"),\n"
+            "                    },\n"
+            "                    data={\n"
+            "                        \"erode_kernel_px\": \"3\",\n"
+            "                        \"dilate_kernel_px\": \"5\",\n"
+            "                        \"crop_padding_px\": \"32\",\n"
+            "                    },\n"
+            "                    timeout=60,\n"
+            "                )\n"
+            "            matte_elapsed = time.time() - t0\n"
+            "            print(f\"Matte test status: {matte_resp.status_code} (elapsed: {matte_elapsed:.2f}s)\")\n"
+            "            if matte_resp.status_code == 200:\n"
+            "                with zipfile.ZipFile(io.BytesIO(matte_resp.content)) as zf:\n"
+            "                    print(f\"Matte ZIP files: {zf.namelist()}\")\n"
+            "            else:\n"
+            "                print(f\"Matte test error detail: {matte_resp.text}\")\n"
+            "        except Exception as e:\n"
+            "            print(f\"Matte test failed: {e}\")\n"
+            "    else:\n"
+            "        print(\"\\nSkipping /api/v1/postprocess/matte test: ENABLE_VITMATTE is False.\")\n",
+            next_id("code_postprocess_check"),
+        )
+    )
+
+    # 17. Stop Server and Tunnel via server_main.stop_server_and_tunnel with thread waiting
+    cells.append(
+        _make_markdown_cell(
+            "## 17. Dừng Server và Cloudflare Tunnel\n"
             "\n"
             "CẢNH BÁO: Không tự động chạy cell này khi dùng 'Run all'! "
             "Để tránh server bị dừng sau khi chạy toàn bộ notebook, cell này được bảo vệ bởi cờ `STOP_SERVER = False`. "
@@ -745,7 +928,7 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     # 17. Server Status / Health Check (Final cell after Run all)
     cells.append(
         _make_markdown_cell(
-            "## 16. Trạng thái server\n"
+            "## 18. Trạng thái server\n"
             "\n"
             "Kiểm tra và xác nhận server vẫn đang hoạt động sau khi thực hiện Run all.",
             next_id("h_server_status"),
@@ -775,10 +958,39 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
         )
     )
 
+    # 17b. Server Logs (18b)
+    cells.append(
+        _make_markdown_cell(
+            "## 18b. Xem log server\n"
+            "\n"
+            "In 80 dòng log gần nhất của uvicorn và server inference từ `/content/server.log` để theo dõi tiến trình và gỡ lỗi khi gặp sự cố.",
+            next_id("h_server_logs"),
+        )
+    )
+    cells.append(
+        _make_code_cell(
+            "import os\n"
+            "\n"
+            "log_path = \"/content/server.log\"\n"
+            "if os.path.exists(log_path):\n"
+            "    with open(log_path, \"r\", encoding=\"utf-8\", errors=\"replace\") as f:\n"
+            "        lines = f.readlines()\n"
+            "    print(f\"=== {log_path} (80 dòng cuối / tổng {len(lines)} dòng) ===\\n\")\n"
+            "    print(\"\".join(lines[-80:]))\n"
+            "else:\n"
+            "    print(f\"Chưa tìm thấy file log tại '{log_path}'. Server có thể chưa được khởi động hoặc tính năng ghi log bị tắt.\")\n",
+            next_id("code_server_logs"),
+        )
+    )
+
     # 18. Troubleshooting Markdown
     cells.append(
         _make_markdown_cell(
             "## Hướng dẫn xử lý sự cố (Troubleshooting)\n"
+            "\n"
+            "- **Xem log server và uvicorn khi gặp lỗi (HTTP 424, 502, tunnel error)**:\n"
+            "  Nếu gặp lỗi hoặc phản hồi không như ý, hãy chạy cell tại **Mục 18b. Xem log server** để xem 80 dòng log gần nhất từ `/content/server.log`. "
+            "File này ghi lại toàn bộ thông báo chi tiết từ uvicorn và backend server_reference (bao gồm chi tiết lỗi Qwen prompt assistant nếu output bị cắt ngắn).\n"
             "\n"
             "- **Tunnel URL thay đổi khi khởi động lại**:\n"
             "  Cloudflare Quick Tunnel tự động cấp một URL `https://*.trycloudflare.com` ngẫu nhiên mỗi khi tiến trình chạy lại. "
@@ -811,7 +1023,7 @@ def generate_notebook(repo_root: Optional[Path] = None) -> Dict[str, Any]:
             "  - Cập nhật URL và Token mới vào ứng dụng UI.\n"
             "\n"
             "- **Lỗi xác thực 401 Unauthorized**:\n"
-            "  Đảm bảo header `Authorization: Bearer <API_TOKEN>` được đính kèm trong mọi request. Token được in ra ở Mục 13.\n",
+            "  Đảm bảo header `Authorization: Bearer <API_TOKEN>` được đính kèm trong mọi request. Token được in ra ở Mục Thông tin kết nối (Mục 14).\n",
             next_id("troubleshooting"),
         )
     )

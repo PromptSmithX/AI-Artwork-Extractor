@@ -24,6 +24,9 @@ export const CandidateCard: React.FC<CandidateCardProps> = ({
   const w = Math.round(Math.abs(x2 - x1))
   const h = Math.round(Math.abs(y2 - y1))
   const areaK = (meta.mask_area_px / 1000).toFixed(1)
+  const sourceHint = meta.sources?.length
+    ? meta.sources.map((s) => (s === '[union]' ? 'Gộp nhiều phần' : s)).join(' · ')
+    : null
 
   return (
     <button
@@ -108,22 +111,69 @@ export const CandidateCard: React.FC<CandidateCardProps> = ({
         >
           {scorePercent}%
         </span>
+
+        {/* Sources badge */}
+        {sourceHint && (
+          <span
+            data-testid="candidate-source-hint"
+            title={sourceHint}
+            style={{
+              position: 'absolute',
+              bottom: '3px',
+              left: '3px',
+              maxWidth: 'calc(100% - 6px)',
+              padding: '1px 4px',
+              borderRadius: '2px',
+              background: 'rgba(0, 0, 0, 0.75)',
+              color: 'var(--text-secondary)',
+              fontSize: '8.5px',
+              fontWeight: 500,
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            {sourceHint}
+          </span>
+        )}
       </div>
 
       {/* Meta Specs */}
       <div style={{ marginTop: '5px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
         <div
-          className="tabular-nums"
           style={{
-            fontSize: '10px',
-            color: 'var(--text-secondary)',
-            fontWeight: 500,
-            whiteSpace: 'nowrap',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
           }}
         >
-          {w} × {h} px
+          <span
+            className="tabular-nums"
+            style={{
+              fontSize: '10px',
+              color: 'var(--text-secondary)',
+              fontWeight: 500,
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {w} × {h} px
+          </span>
+          {meta.rank_score !== undefined && meta.rank_score !== null && (
+            <span
+              className="tabular-nums"
+              style={{
+                fontSize: '9px',
+                color: 'var(--text-muted)',
+                fontWeight: 600,
+              }}
+              title={`Rank score: ${meta.rank_score.toFixed(2)}`}
+            >
+              ★ {meta.rank_score.toFixed(2)}
+            </span>
+          )}
         </div>
         <div
           className="tabular-nums"

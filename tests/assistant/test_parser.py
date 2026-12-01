@@ -7,7 +7,7 @@ from server_reference.qwen_prompt_assistant import (
     PromptAssistantOutputError,
     parse_suggestion,
 )
-from server_reference.schemas import Scope
+from server_reference.schemas import PromptSuggestion, Scope
 
 
 def test_parse_plain_json():
@@ -258,4 +258,152 @@ def test_vietnamese_fields_allowed_with_english_sam_prompt():
     assert sug.target_description == "Miếng vá thêu hình hoa anh túc đỏ"
     assert sug.location_hint == "góc trên bên phải"
     assert sug.reason == "Yêu cầu tách toàn bộ miếng vá có hoa đỏ"
+
+
+def test_validate_suggestion_direct_cases():
+    """Direct tests for validate_suggestion function."""
+    from server_reference.prompt_assistant_common import validate_suggestion
+    from server_reference.schemas import PromptSuggestion, Scope
+
+    # 1. Valid suggestion passes
+    valid = PromptSuggestion(
+        target_description="Valid patch",
+        scope=Scope.ENTIRE_PATCH,
+        sam_prompt="embroidered patch",
+        alternative_prompts=["cloth patch", "badge"],
+        needs_clarification=False,
+    )
+    result = validate_suggestion(valid)
+    assert result.sam_prompt == "embroidered patch"
+    assert result.alternative_prompts == ["cloth patch", "badge"]
+
+    # 2. Non-ASCII alternatives dropped, duplicates removed, capped at 3
+    with_alts = PromptSuggestion(
+        target_description="Patch",
+        scope=Scope.ENTIRE_PATCH,
+        sam_prompt="patch",
+        alternative_prompts=["alt1", "alt2"],
+        needs_clarification=False,
+    )
+    with_alts.alternative_prompts = ["hoa đỏ", "alt1", "alt2", "alt1", "alt3", "alt4"]
+    res_alts = validate_suggestion(with_alts)
+    assert res_alts.alternative_prompts == ["alt1", "alt2", "alt3"]
+
+    # 3. Empty sam_prompt raises when needs_clarification is False
+    empty_prompt = PromptSuggestion(
+        target_description="Patch",
+        scope=Scope.ENTIRE_PATCH,
+        sam_prompt="",
+        needs_clarification=False,
+    )
+    with pytest.raises(PromptAssistantOutputError, match="sam_prompt cannot be empty"):
+        validate_suggestion(empty_prompt)
+
+    # 4. Non-ASCII sam_prompt raises when needs_clarification is False
+    non_ascii = PromptSuggestion(
+        target_description="Patch",
+        scope=Scope.ENTIRE_PATCH,
+        sam_prompt="hoa thêu",
+        needs_clarification=False,
+    )
+    with pytest.raises(PromptAssistantOutputError, match="must be in English"):
+        validate_suggestion(non_ascii)
+
+    # 5. Empty sam_prompt allowed when needs_clarification is True
+    clarify = PromptSuggestion(
+        target_description="Multiple patches",
+        scope=Scope.UNKNOWN,
+        sam_prompt="",
+        needs_clarification=True,
+        clarification_question="Which patch?",
+    )
+    res_clarify = validate_suggestion(clarify)
+    assert res_clarify.sam_prompt == ""
+    assert res_clarify.needs_clarification is True
+
+
+def test_artwork_box_validation():
+    """Verify artwork_box normalization rules: rounding, clamping, inverted/tiny/empty handling."""
+    from server_reference.prompt_assistant_common import validate_suggestion
+
+    base = PromptSuggestion(
+        target_description="Patch",
+        scope=Scope.ENTIRE_PATCH,
+        sam_prompt="patch",
+        needs_clarification=False,
+    )
+
+    # Good box kept
+    base.artwork_box = [100, 100, 800, 800]
+    assert validate_suggestion(base).artwork_box == [100, 100, 800, 800]
+
+    # Floats rounded
+    base.artwork_box = [100.2, 99.8, 800.4, 799.6]
+    assert validate_suggestion(base).artwork_box == [100, 100, 800, 800]
+
+    # Out-of-range clamped
+    base.artwork_box = [-50, -20, 1200, 1500]
+    assert validate_suggestion(base).artwork_box == [0, 0, 1000, 1000]
+
+    # Inverted box -> None
+    base.artwork_box = [800, 800, 100, 100]
+    assert validate_suggestion(base).artwork_box is None
+
+    # Tiny area (< 10000 = 1% frame) -> None
+    base.artwork_box = [100, 100, 150, 150]
+    assert validate_suggestion(base).artwork_box is None
+
+    # Exact threshold area (100 * 100 = 10000) -> kept
+    base.artwork_box = [100, 100, 200, 200]
+    assert validate_suggestion(base).artwork_box == [100, 100, 200, 200]
+
+    # Empty list -> None
+    base.artwork_box = []
+    assert validate_suggestion(base).artwork_box is None
+
+    # Missing / None -> None
+    base.artwork_box = None
+    assert validate_suggestion(base).artwork_box is None
+
+
+def test_parse_suggestion_with_garbage_box():
+    """parse_suggestion tolerates missing or garbage artwork_box without failing."""
+    raw_template = """{{
+        "target_description": "Patch",
+        "scope": "entire_patch",
+        "sam_prompt": "patch",
+        "alternative_prompts": ["badge"],
+        {box_field}
+        "needs_clarification": false,
+        "reason": "Test"
+    }}"""
+
+    # String box
+    sug1 = parse_suggestion(raw_template.format(box_field='"artwork_box": "not a box",'))
+    assert sug1.artwork_box is None
+    assert sug1.sam_prompt == "patch"
+
+    # Dict box
+    sug2 = parse_suggestion(raw_template.format(box_field='"artwork_box": {"x": 10},'))
+    assert sug2.artwork_box is None
+
+    # 2 elements
+    sug3 = parse_suggestion(raw_template.format(box_field='"artwork_box": [100, 200],'))
+    assert sug3.artwork_box is None
+
+    # String elements in list
+    sug4 = parse_suggestion(raw_template.format(box_field='"artwork_box": ["a", "b", "c", "d"],'))
+    assert sug4.artwork_box is None
+
+    # Null box
+    sug5 = parse_suggestion(raw_template.format(box_field='"artwork_box": null,'))
+    assert sug5.artwork_box is None
+
+    # Missing field
+    sug6 = parse_suggestion(raw_template.format(box_field=''))
+    assert sug6.artwork_box is None
+
+    # Good box in JSON
+    sug7 = parse_suggestion(raw_template.format(box_field='"artwork_box": [150.2, 150.8, 850.1, 850.9],'))
+    assert sug7.artwork_box == [150, 151, 850, 851]
 
